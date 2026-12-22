@@ -1,3 +1,5 @@
+#[path = "privacy.rs"]
+mod privacy;
 use std::collections::HashSet;
 use std::process::Command;
 use std::ptr;
@@ -1545,7 +1547,14 @@ pub fn run(cfg: Config, pred: SwiftPredictor) -> Result<(), String> {
             auto_space: false,
             shared: worker_shared,
         };
+        let guard = privacy::Guard::new();
         while let Ok(ev) = rx.recv() {
+            if matches!(&ev, InputEvent::Char(_) | InputEvent::Space | InputEvent::Enter |
+                InputEvent::SmartPunct(_) | InputEvent::Backspace | InputEvent::ClickSuggestion(_))
+                && !guard.allowed() {
+                st.clear_prefix(true);
+                continue;
+            }
             if !st.handle(ev) {
                 break;
             }

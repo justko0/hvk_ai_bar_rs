@@ -23,6 +23,25 @@ enum DbOp {
     Stop,
 }
 
+fn backup(c: &Connection, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    if cfg!(test) || !c.query_row("SELECT EXISTS(SELECT 1 FROM user_words)", [], |r| r.get::<_,bool>(0))? { return Ok(()); }
+    let day = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs()/86400;
+    let dir = path.with_extension("backups");
+    fs::create_dir_all(&dir)?;
+    let dest = dir.join(format!("{day}.db"));
+    if dest.exists() { return Ok(()); }
+    let tmp = dir.join(format!("{day}-{}.tmp", std::process::id()));
+    c.execute("VACUUM INTO ?1", [tmp.to_string_lossy().as_ref()])?;
+    fs::rename(tmp,dest)?;
+    let mut copies: Vec<_> = fs::read_dir(dir)?.flatten().filter_map(|e| {
+        let name = e.file_name().into_string().ok()?;
+        Some((name.strip_suffix(".db")?.parse::<u64>().ok()?,e.path()))
+    }).collect();
+    copies.sort();
+    for (_,file) in copies.into_iter().rev().skip(7) { fs::remove_file(file)?; }
+    Ok(())
+}
+
 pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS user_words (word TEXT PRIMARY KEY, freq INTEGER);
@@ -95,66 +114,43 @@ impl SwiftPredictor {
     }
 
     fn writer_loop(db_path: PathBuf, rx: mpsc::Receiver<DbOp>) {
-        let Ok(conn) = Connection::open(db_path) else {
-            return;
-        };
-        let _ = conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
-        let mut pending = 0usize;
-        let mut in_tx = false;
-
-        let commit = |conn: &Connection, in_tx: &mut bool, pending: &mut usize| {
-            if *in_tx {
-                let _ = conn.execute_batch("COMMIT;");
-                *in_tx = false;
-                *pending = 0;
+        let mut batch = Vec::new();
+        let mut done = false;
+        while !done {
+            if batch.is_empty() { match rx.recv() {
+                Ok(DbOp::Stop) | Err(_) => break,
+                Ok(op) => batch.push(op),
+            } }
+            while batch.len() < 100 {
+                match rx.recv_timeout(Duration::from_millis(75)) {
+                    Ok(DbOp::Stop) | Err(RecvTimeoutError::Disconnected) => { done = true; break; }
+                    Err(RecvTimeoutError::Timeout) => break,
+                    Ok(op) => batch.push(op),
+                }
             }
-        };
-
-        loop {
-            match rx.recv_timeout(Duration::from_secs(2)) {
-                Ok(DbOp::Word(w, f)) => {
-                    if !in_tx {
-                        let _ = conn.execute_batch("BEGIN IMMEDIATE;");
-                        in_tx = true;
-                    }
-                    let _ = conn.execute(
-                        "INSERT INTO user_words (word, freq) VALUES (?1, ?2) \
-                         ON CONFLICT(word) DO UPDATE SET freq = excluded.freq",
-                        params![w, f],
-                    );
-                    pending += 1;
-                    if pending >= 50 {
-                        commit(&conn, &mut in_tx, &mut pending);
+            let save = || -> rusqlite::Result<()> {
+                let mut c = Connection::open(&db_path)?;
+                c.busy_timeout(Duration::from_secs(2))?;
+                init_schema(&c)?;
+                let tx = c.transaction()?;
+                for op in &batch {
+                    match op {
+                        DbOp::Word(w,f) => { tx.execute("INSERT OR REPLACE INTO user_words(word,freq) VALUES (?1,?2)",params![w,f])?; }
+                        DbOp::Ngram(k,w,f) => { tx.execute("INSERT OR REPLACE INTO ngrams(ctx,next,freq) VALUES (?1,?2,?3)",params![k,w,f])?; }
+                        DbOp::Stop => {}
                     }
                 }
-                Ok(DbOp::Ngram(ctx, nxt, f)) => {
-                    if !in_tx {
-                        let _ = conn.execute_batch("BEGIN IMMEDIATE;");
-                        in_tx = true;
-                    }
-                    let _ = conn.execute(
-                        "INSERT INTO ngrams (ctx, next, freq) VALUES (?1, ?2, ?3) \
-                         ON CONFLICT(ctx, next) DO UPDATE SET freq = excluded.freq",
-                        params![ctx, nxt, f],
-                    );
-                    pending += 1;
-                    if pending >= 50 {
-                        commit(&conn, &mut in_tx, &mut pending);
-                    }
-                }
-                Ok(DbOp::Stop) | Err(RecvTimeoutError::Disconnected) => {
-                    commit(&conn, &mut in_tx, &mut pending);
-                    break;
-                }
-                Err(RecvTimeoutError::Timeout) => {
-                    if pending > 0 {
-                        commit(&conn, &mut in_tx, &mut pending);
-                    }
-                }
+                tx.commit()
+            };
+            if save().is_ok() || save().is_ok() {
+                batch.clear();
+            } else {
+                let _ = fs::write(db_path.with_extension("write-error.log"),"SQLite write failed. Check disk space and permissions.");
+                thread::sleep(Duration::from_millis(500));
+                if done || batch.len() >= 100 { if save().is_err() { break; } batch.clear(); }
             }
         }
     }
-
     fn set_word(&mut self, lang: Lang, w: &str, f: i64, keep_max: bool, insort: bool) {
         let li = lang.idx();
         let Some(first_ch) = w.chars().next() else {
@@ -274,7 +270,7 @@ impl SwiftPredictor {
         if let Ok(conn) = Connection::open(&self.db_path) {
             let _ = init_schema(&conn);
             Self::migrate_old_tables(&conn);
-            Self::prune_ngrams(&conn);
+            if backup(&conn, &self.db_path).is_ok() { Self::prune_ngrams(&conn); }
 
             if let Ok(mut stmt) = conn.prepare("SELECT word, freq FROM user_words") {
                 if let Ok(rows) =
@@ -354,16 +350,11 @@ impl SwiftPredictor {
             .query_row("SELECT COUNT(*) FROM ngrams", [], |r| r.get(0))
             .unwrap_or(0);
         if n > MAX_NGRAMS {
-            if let Ok(cutoff) = conn.query_row::<i64, _, _>(
-                "SELECT freq FROM ngrams ORDER BY freq LIMIT 1 OFFSET ?1",
-                params![n / 2],
-                |r| r.get(0),
-            ) {
-                let _ = conn.execute("DELETE FROM ngrams WHERE freq <= ?1", params![cutoff]);
-            }
+            let _ = conn.execute("DELETE FROM ngrams WHERE rowid IN
+                (SELECT rowid FROM ngrams ORDER BY freq ASC, rowid ASC LIMIT ?1)",
+                params![n - MAX_NGRAMS]);
         }
     }
-
     fn ng_add_mem(&mut self, ctx: &str, nxt: &str, value: i64, replace: bool) -> i64 {
         let d = self.ngrams.entry(ctx.to_string()).or_default();
         let old = d.get(nxt).copied().unwrap_or(0);
