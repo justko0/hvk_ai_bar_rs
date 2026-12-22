@@ -28,7 +28,7 @@ fn mci(cmd: &str) -> u32 {
 }
 
 enum VoiceCmd {
-    Start(PathBuf, Sender<Result<(), String>>),
+    Start(PathBuf,u32, Sender<Result<(), String>>),
     StopAndSave(PathBuf, Sender<Result<(), String>>),
     Shutdown,
 }
@@ -47,12 +47,15 @@ impl VoiceRecorder {
             let mut active = false;
             while let Ok(cmd) = rx.recv() {
                 match cmd {
-                    VoiceCmd::Start(path, reply) => {
+                    VoiceCmd::Start(path,mic, reply) => {
                         let _ = fs::remove_file(&path);
                         mci("close hvkrec");
                         if mci("open new Type waveaudio Alias hvkrec") != 0 {
                             let _ = reply.send(Err("Не вдалося відкрити мікрофон".into()));
                             continue;
+                        }
+                        if mic>0 && mci(&format!("set hvkrec input {}",mic-1))!=0{
+                            mci("close hvkrec");let _=reply.send(Err("Пристрій недоступний. Обери 0".into()));continue;
                         }
                         let _ = mci("set hvkrec bitspersample 16 samplespersec 16000 channels 1 alignment 2 bytespersec 32000");
                         if mci("record hvkrec") != 0 {
@@ -102,7 +105,7 @@ impl VoiceRecorder {
         self.recording.load(Ordering::Acquire)
     }
 
-    pub fn start(&self) -> Result<(), String> {
+    pub fn start(&self,mic:u32) -> Result<(), String> {
         if self.is_recording() {
             return Ok(());
         }
@@ -111,7 +114,7 @@ impl VoiceRecorder {
         }
         let (rtx, rrx) = mpsc::channel();
         self.tx
-            .send(VoiceCmd::Start(self.wav_path.clone(), rtx))
+            .send(VoiceCmd::Start(self.wav_path.clone(),mic, rtx))
             .map_err(|_| "Аудіопотік недоступний".to_string())?;
         let res = rrx
             .recv_timeout(Duration::from_secs(5))
@@ -124,6 +127,7 @@ impl VoiceRecorder {
 
     pub fn stop_and_transcribe(
         &self,
+        offline:bool,
         api_key: String,
         model: String,
         lang: Lang,
@@ -153,7 +157,7 @@ impl VoiceRecorder {
                 on_done(Err(err));
                 return;
             }
-            let res = transcribe_wav(&path, &api_key, &model, lang);
+            let res=if offline{local(&path,lang)}else{transcribe_wav(&path,&api_key,&model,lang)};
             let _ = fs::remove_file(&path);
             busy.store(false, Ordering::Release);
             on_done(res);
@@ -218,7 +222,7 @@ fn transcribe_wav(
             &format!("multipart/form-data; boundary={boundary}"),
         )
         .send_bytes(&body)
-        .map_err(|e| format!("Помилка Groq API: {e}"))?;
+        .map_err(|e| match e {ureq::Error::Status(429,_)=>"Вичерпано ліміт Groq".to_string(),ureq::Error::Status(n,_)=>format!("Groq HTTP {n}"),_=>"Groq недоступний".to_string()})?;
 
     let val: Value = resp
         .into_json()
@@ -233,4 +237,26 @@ fn transcribe_wav(
         return Err("Мовлення не розпізнано".into());
     }
     Ok(text)
+}
+
+fn local(path:&std::path::Path,lang:Lang)->Result<String,String>{
+    use std::os::windows::process::CommandExt;
+    let root=std::env::current_exe().map_err(|e|e.to_string())?.with_file_name("whisper");
+    let exe=root.join("whisper-cli.exe");
+    let model=root.join("ggml-base.bin");
+    if !exe.is_file()||!model.is_file(){return Err("Потрібні whisper/whisper-cli.exe та ggml-base.bin поруч з EXE".into())}
+    let out=path.with_extension("wav.txt");
+    if out.exists(){fs::remove_file(&out).map_err(|e|e.to_string())?;}
+    let mut child=std::process::Command::new(exe).current_dir(&root).creation_flags(0x08000000)
+        .arg("-m").arg(model).arg("-f").arg(path).args(["-l",if lang==Lang::Uk{"uk"}else{"en"},"-nt","-otxt","-of"]).arg(path)
+        .spawn().map_err(|e|e.to_string())?;
+    let start=std::time::Instant::now();
+    let ok=loop{
+        if let Ok(Some(s))=child.try_wait(){break s.success()}
+        if start.elapsed().as_secs()>90{let _=child.kill();let _=child.wait();break false}
+        thread::sleep(Duration::from_millis(100));
+    };
+    let text=fs::read_to_string(&out).unwrap_or_default().trim().to_string();
+    let _=fs::remove_file(out);
+    if !ok||text.is_empty(){Err("Помилка локального розпізнавання".into())}else{Ok(text)}
 }

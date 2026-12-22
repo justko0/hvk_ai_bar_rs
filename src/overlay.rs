@@ -1,3 +1,6 @@
+#[path="settings.rs"] mod settings;
+#[path="focus.rs"] mod focus;
+use windows_sys::Win32::UI::WindowsAndMessaging::{MF_POPUP,WS_EX_LAYERED,SetLayeredWindowAttributes,LWA_ALPHA};
 #[path = "privacy.rs"]
 mod privacy;
 use std::collections::HashSet;
@@ -32,7 +35,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow, TrackPopupMenu,
     TranslateMessage, UnhookWindowsHookEx, CS_HREDRAW, CS_VREDRAW, HHOOK, HWND_TOPMOST, IDC_ARROW,
-    IDC_HAND, IDYES, KBDLLHOOKSTRUCT, MB_ICONQUESTION, MB_YESNO, MF_CHECKED, MF_SEPARATOR,
+    IDC_HAND, IDYES, KBDLLHOOKSTRUCT, MB_ICONQUESTION, MB_YESNO, MF_CHECKED, 
     MF_STRING, MF_UNCHECKED, MSG, MSLLHOOKSTRUCT, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
     SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_TOPALIGN, WH_KEYBOARD_LL,
     WH_MOUSE_LL, WM_APP, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
@@ -110,6 +113,7 @@ fn transfer_memory(db: &std::path::Path, dir: &std::path::Path, action: u32)
     use std::fs;
     use std::collections::HashMap;
     use rusqlite::params;
+    type Feedback=Vec<(String,f64,i64)>;
     type Memory = (Vec<(String, i64)>, Vec<(String, String, i64)>);
     let mut conn = rusqlite::Connection::open(db)?;
     predictor::init_schema(&conn)?;
@@ -120,19 +124,27 @@ fn transfer_memory(db: &std::path::Path, dir: &std::path::Path, action: u32)
             w.query_map([], |r| Ok((r.get(0)?,r.get(1)?)))?.collect::<rusqlite::Result<_>>()?,
             n.query_map([], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?.collect::<rusqlite::Result<_>>()?,
         );
+        let mut q=conn.prepare("SELECT k,v,d FROM feedback")?;
+        let feedback:Feedback=q.query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis();
-        let name = format!("memory-{stamp}.json");
-        let file = fs::OpenOptions::new().write(true).create_new(true).open(dir.join(&name))?;
+        let name=if db.ends_with("hvk_work.db"){"memory-work.json"}else{"memory.json"}.to_string();
+        let dest=dir.join(&name);
+        let tmp=dir.join(format!("memory-{stamp}.tmp"));
+        let file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         let mut out = std::io::BufWriter::new(file);
-        serde_json::to_writer(&mut out, &snapshot)?;
+        serde_json::to_writer(&mut out, &(snapshot.0,snapshot.1,feedback))?;
         std::io::Write::flush(&mut out)?;
+        drop(out);
+        if dest.exists(){fs::copy(&dest,dir.join(format!("memory-{stamp}.json")))?;}
+        fs::rename(tmp,dest)?;
         return Ok(name);
     }
     let chat = action == CHAT;
-    let input = dir.join(if chat { "dialog.txt" } else { "memory.json" });
+    let input = dir.join(if chat { "dialog.txt" } else if db.ends_with("hvk_work.db"){"memory-work.json"}else { "memory.json" });
     if fs::metadata(&input)?.len() > 64 * 1024 * 1024 { return Err("Файл більший за 64 МБ".into()); }
     let raw = fs::read_to_string(input)?;
     let data = raw.trim_start_matches('\u{feff}');
+    let mut feedback=Feedback::new();
     let (words, pairs): Memory = if chat {
         let mut lines = data.lines();
         let author = lines.next().unwrap_or("").trim();
@@ -163,6 +175,8 @@ fn transfer_memory(db: &std::path::Path, dir: &std::path::Path, action: u32)
         }
         if counts.is_empty() { return Err("Немає реплік вибраного автора".into()); }
         (counts.into_iter().collect(),links.into_iter().map(|((c,w),f)|(c,w,f)).collect())
+    } else if let Ok((w,n,f))=serde_json::from_str::<(Vec<(String,i64)>,Vec<(String,String,i64)>,Feedback)>(data){
+        feedback=f;(w,n)
     } else { serde_json::from_str(data)? };
     let tx = conn.transaction()?;
     let valid = |w: &str| w != BOS && crate::text::valid_len(w) && clean_token(w) == w;
@@ -180,6 +194,10 @@ fn transfer_memory(db: &std::path::Path, dir: &std::path::Path, action: u32)
         if !valid(&w) || !(1..=1_000_000_000).contains(&f) || context.split(' ').count()>3 ||
             !context.split(' ').all(|s| s == BOS || valid(s)) { return Err("Некоректна фраза".into()); }
         tx.execute("INSERT INTO ngrams(ctx,next,freq) VALUES (?1,?2,?3) ON CONFLICT(ctx,next) DO UPDATE SET freq=CASE WHEN ?4 THEN freq+excluded.freq ELSE MAX(freq,excluded.freq) END",params![ctx,w,f,chat])?;
+    }
+    for (k,v,d) in feedback {
+        if k.len()>512||!v.is_finite()||v.abs()>1e12||!(0..=1000000).contains(&d){return Err("Некоректні дані моделі".into())}
+        tx.execute("INSERT INTO feedback VALUES (?1,?2,?3) ON CONFLICT(k) DO UPDATE SET v=excluded.v,d=excluded.d WHERE excluded.d>feedback.d",params![k,v,d])?;
     }
     tx.commit()?;
     Ok(format!("Імпортовано слів: {size}"))
@@ -204,7 +222,7 @@ fn dialog_roundtrip() {
     let n: i64 = c.query_row("SELECT freq FROM ngrams WHERE ctx='@привіт як' AND next='ти'", [], |r| r.get(0)).unwrap();
     assert_eq!(n, 2);
     drop(c);
-    for file in ["first.db","second.db","dialog.txt","memory.json", &name] {
+    for file in ["first.db","second.db","dialog.txt", &name] {
         fs::remove_file(dir.join(file)).unwrap();
     }
     let _ = fs::remove_dir(dir);
@@ -219,11 +237,14 @@ enum InputEvent {
     Nav,
     Shortcut,
     ResetHistory,
+    Incognito,
+    Window(isize),
     ClickSuggestion(usize),
     BanWord(String),
     ToggleProfile,
     RestoreWords,
-    ShowStats(Sender<(u64, u64)>),
+    ShowStats(Sender<String>),
+    Apply(Config),
     ToggleLearn,
     SetSmartPunct(bool),
     ToggleGemini,
@@ -266,6 +287,7 @@ struct AppShared {
     bar_rect: [AtomicI32; 4],
     hvk_rect: [AtomicI32; 4],
     visible: AtomicBool,
+    voice_target:AtomicIsize,
     suspended: AtomicBool,
     auto_space: AtomicBool,
     smart_punct: AtomicBool,
@@ -438,6 +460,9 @@ fn set_status(shared: &Arc<AppShared>, msg: Option<String>, ttl_secs: u64) {
 }
 
 struct WorkerState {
+    sample:Option<Vec<String>>,
+    windows:std::collections::HashMap<(isize,String),Vec<String>>,
+    active:Option<(isize,String)>,
     pred: Option<SwiftPredictor>,
     cfg: Config,
     context: Vec<String>,
@@ -455,6 +480,7 @@ impl WorkerState {
     }
 
     fn clear_prefix(&mut self, clear_history: bool) {
+        self.sample=None;
         self.prefix.clear();
         if clear_history {
             self.context.clear();
@@ -493,6 +519,7 @@ impl WorkerState {
         publish_suggestions(&self.shared, local.clone(), HashSet::new());
 
         if local.len() < self.cfg.num_suggestions
+            && self.pred.as_ref().is_some_and(|p|p.confidence(&snapshot)<self.cfg.threshold)
             && self.cfg.learn_enabled
             && self.cfg.gemini_enabled && !self.cfg.gemini_api_key.trim().is_empty()
         {
@@ -523,6 +550,11 @@ impl WorkerState {
         } else {
             clean_token(word)
         };
+        if let Some(sample)=self.sample.take(){
+            if self.cfg.learn_enabled && tok.chars().count()>2{
+                if let Some(p)=self.pred.as_mut(){p.model.measure(&sample,&tok);}
+            }
+        }
         self.prefix.clear();
         if !tok.is_empty() {
             self.append_ctx(&tok);
@@ -543,6 +575,10 @@ impl WorkerState {
     }
 
     fn show_prefix(&mut self) {
+        let n=self.prefix.chars().count();
+        if n<2{self.sample=None;}
+        if n<self.cfg.min_prefix{publish_suggestions(&self.shared,vec![],HashSet::new());return}
+        if let Some(p)=self.pred.as_mut(){p.corrections_enabled=self.cfg.corrections;}
         let cap_start = self.context.last().map(String::as_str) == Some(BOS);
         let matches = self
             .pred
@@ -556,6 +592,7 @@ impl WorkerState {
                 )
             })
             .unwrap_or_default();
+        if self.cfg.learn_enabled && n==2{self.sample=Some(matches.clone());}
         if self.cfg.learn_enabled && !matches.is_empty() {
             let key = clean_token(&self.prefix);
             if !key.is_empty() {
@@ -568,6 +605,7 @@ impl WorkerState {
     }
 
     fn handle(&mut self, ev: InputEvent) -> bool {
+        if matches!(&ev,InputEvent::ToggleProfile|InputEvent::ResetMemory(_)|InputEvent::ToggleLearn|InputEvent::SwapPredictor(..)|InputEvent::Transfer(_)){self.windows.clear();self.active=None;}
         match ev {
             InputEvent::Quit => return false,
             InputEvent::BanWord(word) => {
@@ -582,11 +620,22 @@ impl WorkerState {
                 if let Some(p)=self.pred.as_mut(){p.model.restore();}
                 self.show_prefix();
             }
+            InputEvent::Apply(c)=>{
+                self.windows.clear();self.active=None;
+                self.cfg=c.clone();
+                if let Ok(mut cfg)=self.shared.cfg.lock(){*cfg=c;}
+                self.shared.smart_punct.store(self.cfg.smart_punct,Ordering::Release);
+                if let Ok(mut ui)=self.shared.ui.lock(){ui.num_suggestions=self.cfg.num_suggestions;ui.learning=self.cfg.learn_enabled;}
+                self.shared.ai.clear_cache();self.clear_prefix(true);
+                let h=self.shared.bar_hwnd.load(Ordering::Acquire);
+                unsafe{PostMessageW(h,WM_APP_REPOS,0,0);}
+                set_status(&self.shared,Some("Налаштування збережено".into()),2);
+            }
             InputEvent::ToggleProfile => {
                 let next_profile = if self.cfg.profile == "work" { "personal" } else { "work" };
                 let mut next_cfg = self.cfg.clone();
                 next_cfg.profile = next_profile.to_string();
-                let _ = config::save_config(&next_cfg);
+                if config::save_config(&next_cfg).is_err(){set_status(&self.shared,Some("Помилка збереження".into()),4);return true;}
                 if let Ok(mut c) = self.shared.cfg.lock() {
                     *c = next_cfg.clone();
                 }
@@ -603,12 +652,24 @@ impl WorkerState {
                 set_status(&self.shared, Some(label.into()), 4);
             }
             InputEvent::ShowStats(tx) => {
-                let stats = self.pred.as_ref().map(|p| p.model.counts()).unwrap_or((0, 0));
+                let stats=self.pred.as_ref().map(|p|p.model.stats()).unwrap_or_default();
                 let _ = tx.send(stats);
             }
             InputEvent::Shortcut | InputEvent::Nav => {
                 self.clear_prefix(false);
             }
+            InputEvent::Window(h)=>{
+                if self.windows.len()>=12{self.windows.clear();}
+                if self.cfg.learn_enabled && !self.context.is_empty(){
+                    if let Some(old)=self.active.take(){self.windows.insert(old,self.context.clone());}
+                }
+                self.clear_prefix(true);
+                self.active=focus::app(h).map(|name|(h,name));
+                if let Some(key)=&self.active{
+                    if let Some(ctx)=self.windows.remove(key){self.context=ctx;}
+                }
+            }
+            InputEvent::Incognito=>{self.windows.clear();self.active=None;self.clear_prefix(true);}
             InputEvent::ResetHistory => {
                 self.clear_prefix(true);
             }
@@ -634,7 +695,7 @@ impl WorkerState {
                 let mut next = self.cfg.clone();
                 next.gemini_enabled = !next.gemini_enabled;
                 if next.gemini_enabled && next.gemini_api_key.trim().is_empty() {
-                    set_status(&self.shared, Some("Додай gemini_api_key у config.ini та перезавантаж налаштування".into()), 8);
+                    set_status(&self.shared, Some("Додай ключ Gemini в налаштуваннях".into()), 8);
                 } else if config::save_config(&next).is_err() {
                     set_status(&self.shared, Some("Не вдалося зберегти config.ini".into()), 6);
                 } else {
@@ -707,6 +768,7 @@ impl WorkerState {
                 if chosen.is_empty() {
                     return true;
                 }
+                self.sample=None;
                 let typed = std::mem::take(&mut self.prefix);
                 if self.cfg.learn_enabled && !typed.is_empty() {
                     if let Some(pred) = self.pred.as_mut() {
@@ -932,7 +994,8 @@ unsafe extern "system" fn win_event_proc(
         if hwnd != 0 && hwnd != bar && hwnd != hvk && hwnd != prev {
             sh.last_fg_hwnd.store(hwnd, Ordering::Relaxed);
             sh.mods_down.store(0, Ordering::Release);
-            let _ = sh.tx.send(InputEvent::ResetHistory);
+            sh.voice_target.store(0,Ordering::Release);
+            let _=sh.tx.send(InputEvent::Window(hwnd));
         }
     } else if event == EVENT_OBJECT_LOCATIONCHANGE
         && id_object == 0
@@ -1093,12 +1156,13 @@ unsafe fn paint_bar(hwnd: HWND, sh: &Arc<AppShared>, local: &mut LocalUi) {
             st,
         )
     };
+    let accent=sh.cfg.lock().map(|c|c.accent.swap_bytes()>>8).unwrap_or(ACCENT_COLOR);
     let layout = compute_layout(w, h, num_sugs, scale);
 
     // Мова
     FillRect(mem_dc, &layout.lang, local.gdi.br_lang);
     let old_font = SelectObject(mem_dc, local.gdi.font_small);
-    draw_centered_text(mem_dc, &layout.lang, lang.badge(), ACCENT_COLOR);
+    draw_centered_text(mem_dc, &layout.lang, lang.badge(), accent);
 
     // Підказки або статус
     SelectObject(mem_dc, local.gdi.font_main);
@@ -1112,7 +1176,7 @@ unsafe fn paint_bar(hwnd: HWND, sh: &Arc<AppShared>, local: &mut LocalUi) {
             bottom: h - py,
         };
         FillRect(mem_dc, &r, local.gdi.br_btn);
-        draw_centered_text(mem_dc, &r, &st, ACCENT_COLOR);
+        draw_centered_text(mem_dc, &r, &st, accent);
     } else {
         let center = num_sugs / 2;
         for (i, r) in layout.sugs.iter().enumerate() {
@@ -1129,7 +1193,7 @@ unsafe fn paint_bar(hwnd: HWND, sh: &Arc<AppShared>, local: &mut LocalUi) {
                     let fg = if ai_set.contains(&word.to_lowercase()) {
                         AI_COLOR
                     } else if i == center {
-                        ACCENT_COLOR
+                        accent
                     } else {
                         TEXT_COLOR
                     };
@@ -1218,7 +1282,7 @@ fn spawn_download_and_reload(sh: Arc<AppShared>) {
         });
         match res {
             Ok(d) => {
-                let mut updated = cur_cfg;
+                let mut updated=sh.cfg.lock().unwrap_or_else(|e|e.into_inner()).clone();
                 if !d.uk_path.is_empty() {
                     updated.ua_dict_path = d.uk_path;
                 }
@@ -1247,67 +1311,29 @@ fn spawn_download_and_reload(sh: Arc<AppShared>) {
 
 unsafe fn show_settings_menu(hwnd: HWND, sh: &Arc<AppShared>) {
     let menu = CreatePopupMenu();
-    let enabled = sh.cfg.lock().map(|c| c.gemini_enabled).unwrap_or(false);
-    AppendMenuW(menu, MF_STRING | if enabled { MF_CHECKED } else { MF_UNCHECKED },
-        GEMINI as usize, wide("Підказки Gemini").as_ptr());
-    for (id, label) in [(FOLDER,"Відкрити папку даних"),(EXPORT,"Експорт пам’яті в JSON"),
-        (IMPORT,"Імпорт пам’яті з memory.json"),(CHAT,"Навчання з dialog.txt")] {
-        AppendMenuW(menu, MF_STRING, id as usize, wide(label).as_ptr());
-    }
-    AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-    let autostart = config::is_autostart_enabled();
-    let smart_punct = sh.smart_punct.load(Ordering::Acquire);
-
-    AppendMenuW(
-        menu,
-        MF_STRING,
-        MENU_DOWNLOAD as usize,
-        wide("Завантажити / оновити UA + EN словники").as_ptr(),
-    );
-    AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-    AppendMenuW(
-        menu,
-        MF_STRING | if autostart { MF_CHECKED } else { MF_UNCHECKED },
-        MENU_AUTOSTART as usize,
-        wide("Автозапуск із Windows").as_ptr(),
-    );
-    AppendMenuW(
-        menu,
-        MF_STRING | if smart_punct { MF_CHECKED } else { MF_UNCHECKED },
-        MENU_SMART_PUNCT as usize,
-        wide("Розумна пунктуація («слово ,» → «слово, »)").as_ptr(),
-    );
-    AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-    AppendMenuW(
-        menu,
-        MF_STRING,
-        MENU_OPEN_CFG as usize,
-        wide("Відкрити config.ini (API ключ, модель, кількість)").as_ptr(),
-    );
-    AppendMenuW(
-        menu,
-        MF_STRING,
-        MENU_RELOAD as usize,
-        wide("Перезавантажити config.ini та словники").as_ptr(),
-    );
-    AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-    let cur_profile = sh.cfg.lock().map(|c| c.profile.clone()).unwrap_or_else(|_| "personal".into());
-    let profile_label = if cur_profile == "work" {
-        "Профіль: Робочий (змінити на Особистий)"
-    } else {
-        "Профіль: Особистий (змінити на Робочий)"
+    let cfg=sh.cfg.lock().unwrap_or_else(|e|e.into_inner()).clone();
+    let enabled=cfg.gemini_enabled;
+    let autostart=config::is_autostart_enabled();
+    let smart_punct=cfg.smart_punct;
+    let group=|name:&str,items:&[(u32,&str,bool)]|{
+        let h=if name.is_empty(){menu}else{
+            let h=CreatePopupMenu();
+            AppendMenuW(menu,MF_POPUP,h as usize,wide(name).as_ptr());h
+        };
+        for &(id,label,on) in items{
+            AppendMenuW(h,MF_STRING|if on{MF_CHECKED}else{MF_UNCHECKED},id as usize,wide(label).as_ptr());
+        }
     };
-    AppendMenuW(menu,MF_STRING,1099,wide("Відновити приховані слова").as_ptr());
-    AppendMenuW(menu, MF_STRING, MENU_PROFILE as usize, wide(profile_label).as_ptr());
-    AppendMenuW(menu, MF_STRING, MENU_STATS as usize, wide("Статистика точності").as_ptr());
-    AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-    AppendMenuW(
-        menu,
-        MF_STRING,
-        MENU_RESET_MEM as usize,
-        wide("Скинути навчену пам'ять").as_ptr(),
-    );
-
+    group("",&[(1100,"Налаштування…",false)]);
+    group("Передбачення",&[(1100,"Кількість і виправлення…",false),(MENU_SMART_PUNCT,"Розумна пунктуація",smart_punct)]);
+    group("Словники",&[(MENU_DOWNLOAD,"Оновити UA та EN",false),(EXPORT,"Експорт профілю",false),(IMPORT,"Імпорт профілю",false),(1099,"Відновити приховані слова",false)]);
+    group("Навчання",&[(1101,"Персональне навчання",cfg.learn_enabled),(CHAT,"Навчити з dialog.txt",false),(MENU_RESET_MEM,"Скинути пам’ять профілю…",false)]);
+    group("Штучний інтелект",&[(GEMINI,"Gemini за низької впевненості",enabled),(1100,"Ключі, моделі й перевірка API…",false)]);
+    group("Голос",&[(1100,if cfg.offline{"whisper.cpp • налаштування…"}else{"Groq • налаштування…"},false)]);
+    group("",&[(MENU_PROFILE,if cfg.profile=="work"{"Робочий → Особистий"}else{"Особистий → Робочий"},false),(1100,"Оформлення…",false)]);
+    group("Приватність",&[(1103,"Інкогніто",sh.suspended.load(Ordering::Acquire)),(1100,"Винятки програм…",false)]);
+    group("",&[(MENU_STATS,"Статистика прогнозів",false)]);
+    group("Система",&[(MENU_AUTOSTART,"Автозапуск",autostart),(FOLDER,"Папка даних",false),(MENU_OPEN_CFG,"Відкрити config.ini",false),(MENU_RELOAD,"Перечитати конфіг і словники",false),(1102,"Діагностика",false),(1104,"Збірки на GitHub",false)]);
     let mut pt = POINT { x: 0, y: 0 };
     GetCursorPos(&mut pt);
     let bar = load_rect(&sh.bar_rect);
@@ -1332,7 +1358,26 @@ unsafe fn show_settings_menu(hwnd: HWND, sh: &Arc<AppShared>) {
     PostMessageW(hwnd, WM_NULL, 0, 0);
     DestroyMenu(menu);
 
+    if sh.suspended.load(Ordering::Acquire)&&cmd!=1103&&cmd!=1102{return}
+    if sh.dl_busy.load(Ordering::Acquire)&&cmd!=1102&&cmd!=1103{set_status(sh,Some("Триває оновлення".into()),3);return}
     match cmd {
+        1100=>settings::open(Arc::clone(sh)),
+        1101=>{let _=sh.tx.send(InputEvent::ToggleLearn);}
+        1102=>{
+            let status=sh.ai.status.lock().map(|s|s.clone()).unwrap_or_default();
+            let msg=format!("Gemini: {status}\nПрофіль: {}\nДані: {}",cfg.profile,config::base_dir().display());
+            MessageBoxW(hwnd,wide(&msg).as_ptr(),wide("Діагностика").as_ptr(),0);
+        }
+        1103=>{
+            if sh.voice.is_recording(){set_status(sh,Some("Спершу заверши запис".into()),3);return}
+            let was=sh.suspended.fetch_xor(true,Ordering::AcqRel);
+            sh.voice_target.store(0,Ordering::Release);
+            sh.mods_down.store(0,Ordering::Release);
+            sh.ai.clear_cache();
+            let _=sh.tx.send(InputEvent::Incognito);
+            set_status(sh,Some(if was{"Підказки відновлено"}else{"Інкогніто"}.into()),3);
+        }
+        1104=>{let _=Command::new("explorer.exe").arg("https://github.com/justko0/hvk_ai_bar_rs/actions").spawn();}
         GEMINI => {
             if enabled || MessageBoxW(hwnd, wide("Коли навчання активне й локальних підказок бракує, до Google надсилатиметься до 8 останніх слів поточного речення. Можлива оплата за тарифом API. Увімкнути?").as_ptr(), wide("Gemini").as_ptr(), MB_YESNO | MB_ICONQUESTION) == IDYES {
                 let _ = sh.tx.send(InputEvent::ToggleGemini);
@@ -1342,7 +1387,7 @@ unsafe fn show_settings_menu(hwnd: HWND, sh: &Arc<AppShared>) {
         EXPORT | IMPORT | CHAT => {
             let message = match cmd {
                 CHAT => "dialog.txt (UTF-8) у папці даних. Перший рядок — твоє ім’я. Далі кожна репліка з нового рядка у форматі Ім’я: текст. Повторний імпорт збільшує вагу. Навчити локально?",
-                IMPORT => "Об’єднати memory.json з поточною пам’яттю? Для однакових записів буде використано більшу вагу.",
+                IMPORT => "Об’єднати експорт активного профілю (memory.json або memory-work.json) з пам’яттю? Для однакових записів буде використано більшу вагу.",
                 _ => "Створити локальну копію слів і фраз? JSON не зашифрований.",
             };
             if MessageBoxW(hwnd, wide(message).as_ptr(), wide("HVK AI Bar").as_ptr(), MB_YESNO | MB_ICONQUESTION) == IDYES {
@@ -1356,11 +1401,11 @@ unsafe fn show_settings_menu(hwnd: HWND, sh: &Arc<AppShared>) {
         MENU_STATS => {
             let (stx, srx) = mpsc::channel();
             let _ = sh.tx.send(InputEvent::ShowStats(stx));
-            if let Ok((acc, shown)) = srx.recv_timeout(Duration::from_secs(2)) {
-                let pct = if shown > 0 { (acc as f64 * 100.0) / shown as f64 } else { 0.0 };
-                let msg = format!("Вибрано підказок: {acc}\nПоказано: {shown}\nТочність (CTR): {pct:.1}%");
-                MessageBoxW(hwnd, wide(&msg).as_ptr(), wide("Статистика точності").as_ptr(), 0);
-            }
+            let bg=Arc::clone(sh);
+            thread::spawn(move||match srx.recv_timeout(Duration::from_secs(4)){
+                Ok(msg)=>{MessageBoxW(0,wide(&msg).as_ptr(),wide("Статистика прогнозів").as_ptr(),0);}
+                Err(_)=>set_status(&bg,Some("Статистика тимчасово недоступна".into()),3)
+            });
         }
         MENU_DOWNLOAD => spawn_download_and_reload(Arc::clone(sh)),
         MENU_AUTOSTART => config::set_autostart(!autostart),
@@ -1395,7 +1440,7 @@ unsafe fn show_settings_menu(hwnd: HWND, sh: &Arc<AppShared>) {
         MENU_RESET_MEM => {
             let ans = MessageBoxW(
                 hwnd,
-                wide("Видалити всі вивчені слова та фрази?").as_ptr(),
+                wide("Очистити слова, фрази, статистику й модель активного профілю? Резервні копії збережуться.").as_ptr(),
                 wide("Скинути пам'ять").as_ptr(),
                 MB_YESNO | MB_ICONQUESTION,
             );
@@ -1416,6 +1461,7 @@ unsafe fn show_settings_menu(hwnd: HWND, sh: &Arc<AppShared>) {
 
 unsafe fn reposition_to_rect(hwnd: HWND, sh: &Arc<AppShared>, local: &mut LocalUi, r: WinRect) {
     let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+    if let Ok(c)=sh.cfg.lock(){SetLayeredWindowAttributes(hwnd,0,c.opacity,LWA_ALPHA);}
     let base_h = sh.cfg.lock().map(|c| c.bar_height).unwrap_or(38) as f32;
     let bar_h = (base_h * dpi / 96.0).round() as i32;
     let bar_y = (r.top - bar_h).max(0);
@@ -1589,7 +1635,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let word = sh.ui.lock().ok().and_then(|u| u.slots.get(idx).cloned()).unwrap_or_default();
                 if !word.is_empty() {
                     let menu = CreatePopupMenu();
-                    let label = format!("Видалити «{word}» з пам’яті");
+                    let label = format!("Приховати підказки зі словом «{word}»");
                     AppendMenuW(menu, MF_STRING, MENU_BAN_WORD as usize, wide(&label).as_ptr());
                     let mut pt = POINT { x: 0, y: 0 };
                     GetCursorPos(&mut pt);
@@ -1626,13 +1672,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     let _ = sh.tx.send(InputEvent::ClickSuggestion(idx));
                 }
                 Hit::Mic => {
-                    let (api_key, model) = sh
+                    if sh.suspended.load(Ordering::Acquire){return 0}
+                    let (api_key, model,offline,mic,exclude) = sh
                         .cfg
                         .lock()
-                        .map(|c| (c.groq_api_key.clone(), c.groq_model.clone()))
+                        .map(|c| (c.groq_api_key.clone(), c.groq_model.clone(),c.offline,c.mic,c.exclude.clone()))
                         .unwrap_or_default();
-                    if api_key.trim().is_empty() {
-                        set_status(sh, Some("Додай groq_api_key у config.ini".into()), 5);
+                    if !offline && api_key.trim().is_empty() {
+                        set_status(sh, Some("Додай ключ Groq у налаштуваннях".into()), 5);
                     } else if sh.voice.is_recording() {
                         if let Ok(mut ui) = sh.ui.lock() {
                             ui.recording = false;
@@ -1640,9 +1687,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         set_status(sh, Some("Розпізнавання...".into()), 15);
                         let lang = sh.ui.lock().map(|u| u.lang).unwrap_or(Lang::Uk);
                         let sh_cb = Arc::clone(sh);
-                        sh.voice.stop_and_transcribe(api_key, model, lang, move |res| {
+                        let target=sh.voice_target.load(Ordering::Acquire);
+                        sh.voice.stop_and_transcribe(offline,api_key, model, lang, move |res| {
                             match res {
                                 Ok(text) => {
+                                    if target==0 || target!=sh_cb.voice_target.load(Ordering::Acquire)||sh_cb.suspended.load(Ordering::Acquire)||!focus::allowed(target,&exclude)||!privacy::Guard::new().allowed()||target!=focus::current(){
+                                        set_status(&sh_cb,Some("Вставлення скасовано — змінився фокус".into()),4);return
+                                    }
                                     paste_text_instantly(&format!("{text} "), 0);
                                     set_status(&sh_cb, None, 0);
                                 }
@@ -1652,7 +1703,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             }
                         });
                     } else {
-                        match sh.voice.start() {
+                        let target=focus::current();
+                        if !focus::allowed(target,&exclude){set_status(sh,Some("Недоступно в цьому вікні".into()),3);return 0}
+                        sh.voice_target.store(target,Ordering::Release);
+                        match sh.voice.start(mic) {
                             Ok(()) => {
                                 if let Ok(mut ui) = sh.ui.lock() {
                                     ui.recording = true;
@@ -1734,6 +1788,7 @@ pub fn run(cfg: Config, pred: SwiftPredictor) -> Result<(), String> {
             AtomicI32::new(0),
         ],
         visible: AtomicBool::new(false),
+        voice_target:AtomicIsize::new(0),
         suspended: AtomicBool::new(false),
         auto_space: AtomicBool::new(false),
         smart_punct: AtomicBool::new(cfg.smart_punct),
@@ -1745,6 +1800,7 @@ pub fn run(cfg: Config, pred: SwiftPredictor) -> Result<(), String> {
     let worker_shared = Arc::clone(&shared);
     let worker = thread::spawn(move || {
         let mut st = WorkerState {
+            sample:None,windows:Default::default(),active:None,
             pred: Some(pred),
             cfg,
             context: Vec::new(),
@@ -1757,10 +1813,11 @@ pub fn run(cfg: Config, pred: SwiftPredictor) -> Result<(), String> {
         while let Ok(ev) = rx.recv() {
             if matches!(&ev, InputEvent::Char(_) | InputEvent::Space | InputEvent::Enter |
                 InputEvent::SmartPunct(_) | InputEvent::Backspace | InputEvent::ClickSuggestion(_))
-                && !guard.allowed() {
+                && (st.shared.suspended.load(Ordering::Acquire)|| !guard.allowed() || !focus::allowed(focus::current(),&st.cfg.exclude)) {
                 st.clear_prefix(true);
                 continue;
             }
+            if st.active.is_none(){let h=focus::current();st.active=focus::app(h).map(|name|(h,name));}
             if !st.handle(ev) {
                 break;
             }
@@ -1802,7 +1859,7 @@ pub fn run(cfg: Config, pred: SwiftPredictor) -> Result<(), String> {
             return Err("Не вдалося зареєструвати клас вікна".into());
         }
         let hwnd = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
             cls_name.as_ptr(),
             wide("HVK AI Bar").as_ptr(),
             WS_POPUP,

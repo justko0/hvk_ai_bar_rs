@@ -69,6 +69,7 @@ pub fn clear_learned_memory(db_path: &Path) -> rusqlite::Result<()> {
 }
 
 pub struct SwiftPredictor {
+    pub corrections_enabled:bool,
     pub model: adaptive::Model,
     pub db_path: PathBuf,
     storage_dir: PathBuf,
@@ -88,6 +89,7 @@ pub struct SwiftPredictor {
 }
 
 impl SwiftPredictor {
+    #[cfg(test)]
     pub fn new(ua_dict_path: &str, en_dict_path: &str) -> Self {
         Self::new_with_profile(ua_dict_path,en_dict_path,"personal")
     }
@@ -102,6 +104,7 @@ impl SwiftPredictor {
         let writer = thread::spawn(move || Self::writer_loop(writer_db_path, db_rx));
 
         let mut pred = Self {
+            corrections_enabled:true,
             model: adaptive::Model::default(),
             db_path,
             storage_dir,
@@ -372,6 +375,7 @@ impl SwiftPredictor {
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM ngrams", [], |r| r.get(0))
             .unwrap_or(0);
+        let _=conn.execute_batch("PRAGMA optimize; DELETE FROM feedback WHERE k LIKE 'hide:%' AND v=0;");
         if n > MAX_NGRAMS {
             let _ = conn.execute("DELETE FROM ngrams WHERE rowid IN
                 (SELECT rowid FROM ngrams ORDER BY freq ASC, rowid ASC LIMIT ?1)",
@@ -528,6 +532,12 @@ impl SwiftPredictor {
         extra
     }
 
+    pub fn confidence(&self,ctx:&[String])->usize{
+        let d=self.next_dist(ctx);
+        let total:f64=d.values().sum();
+        let best=d.values().copied().fold(0.0,f64::max);
+        (100.0*best/(total+0.04)) as usize
+    }
     pub fn predict_next(&self, context: &[String], limit: usize) -> Vec<String> {
         if context.is_empty() || limit == 0 {
             return Vec::new();
@@ -540,6 +550,7 @@ impl SwiftPredictor {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         for (w, _) in ranked {
+            if self.model.blocked.contains(&w){continue}
             if !seen.insert(w.clone()) {
                 continue;
             }
@@ -719,7 +730,7 @@ impl SwiftPredictor {
             ranked.truncate(limit);
         }
         ranked.sort_by(compare);
-        if p_chars.len() >= 3 && p_chars.len() <= 36 && !freq.contains_key(&p) {
+        if self.corrections_enabled && p_chars.len() >= 3 && p_chars.len() <= 36 && !freq.contains_key(&p) {
             let mut fixes: Vec<_> = self.corrections(&p_chars, lang).into_iter()
                 .filter(|w| !w.starts_with(&p))
                 .map(|w| (score_of(&w), w)).collect();
@@ -735,7 +746,7 @@ impl SwiftPredictor {
         let mut seen: HashSet<String> = pool.iter().cloned().collect();
         let mut results: Vec<String> = pool.into_iter().map(|w| self.fmt(&w, is_cap)).collect();
 
-        if results.len() < limit && (4..=36).contains(&p_chars.len()) {
+        if self.corrections_enabled && results.len() < limit && (4..=36).contains(&p_chars.len()) {
             let max_d = if p_chars.len() <= 4 { 1 } else { 2 };
             let lp = p_chars.len();
             let candidates: Vec<String> = self.bucket(lang, first_ch).to_vec();
@@ -782,7 +793,7 @@ impl SwiftPredictor {
             results.truncate(limit);
         }
         self.model.rerank(&mut results,context_words.last().map(String::as_str).unwrap_or(""));
-        if p_chars.len() >= 3 && !self.is_known(&p) {
+        if self.corrections_enabled && p_chars.len() >= 3 && !self.is_known(&p) {
             if let Some(other) = adaptive::layout(&p) {
                 if self.is_known(&other) && !self.model.blocked.contains(&other) {
                     results.insert(0,self.fmt(&other,is_cap));

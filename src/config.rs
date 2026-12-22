@@ -1,3 +1,4 @@
+#[path="vault.rs"] pub mod vault;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,6 +16,14 @@ const APP_REG_NAME: &str = "HVK_AI_Bar";
 
 #[derive(Clone, Debug)]
 pub struct Config {
+    pub offline:bool,
+    pub exclude:String,
+    pub threshold:usize,
+    pub opacity:u8,
+    pub accent:u32,
+    pub corrections:bool,
+    pub min_prefix:usize,
+    pub mic:u32,
     pub profile: String,
     pub groq_api_key: String,
     pub groq_model: String,
@@ -32,12 +41,13 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            offline:false,exclude:String::new(),threshold:65,opacity:255,accent:0x99ffcc,corrections:true,min_prefix:2,mic:0,
             profile: "personal".into(),
             groq_api_key: String::new(),
             groq_model: "whisper-large-v3-turbo".into(),
             gemini_enabled: false,
             gemini_api_key: String::new(),
-            gemini_model: "gemini-2.5-flash".to_string(),
+            gemini_model: "gemini-3.5-flash-lite".to_string(),
             ua_dict_path: String::new(),
             en_dict_path: String::new(),
             bar_height: 38,
@@ -90,6 +100,9 @@ pub fn resolve_db_path(ua_dict_path: &str, en_dict_path: &str) -> PathBuf {
 
 pub fn load_config() -> Config {
     let mut cfg = Config::default();
+    cfg.gemini_api_key=vault::read("Gemini");
+    cfg.groq_api_key=vault::read("Groq");
+    let mut legacy=false;
     let path = config_path();
     let Ok(raw) = fs::read_to_string(&path) else {
         if !path.exists() { let _ = save_config(&cfg); }
@@ -115,11 +128,19 @@ pub fn load_config() -> Config {
         let key = k.trim().to_ascii_lowercase();
         let val = v.trim();
         match key.as_str() {
+            "offline" => cfg.offline=val=="1",
+            "exclude" => cfg.exclude=val.to_lowercase(),
+            "threshold" => cfg.threshold=val.parse::<usize>().unwrap_or(65).min(100),
+            "opacity" => cfg.opacity=val.parse::<u8>().unwrap_or(255).max(100),
+            "accent" => cfg.accent=u32::from_str_radix(val,16).unwrap_or(0x99ffcc),
+            "mic" => cfg.mic=val.parse().unwrap_or(0),
+            "corrections" => cfg.corrections=val!="0",
+            "min_prefix" => cfg.min_prefix=val.parse::<usize>().unwrap_or(2).clamp(1,4),
             "profile" if val=="work" => cfg.profile=val.into(),
-            "groq_api_key" => cfg.groq_api_key=val.into(),
+            "groq_api_key" if !val.is_empty()=>{legacy=true;cfg.groq_api_key=val.into();},
             "groq_model" if !val.is_empty() => cfg.groq_model=val.into(),
             "gemini_enabled" => cfg.gemini_enabled = val == "1",
-            "gemini_api_key" => cfg.gemini_api_key = val.to_string(),
+            "gemini_api_key" if !val.is_empty()=>{legacy=true;cfg.gemini_api_key=val.into();},
             "gemini_model" if !val.is_empty() => cfg.gemini_model = val.to_string(),
             "ua_dict_path" => cfg.ua_dict_path = val.to_string(),
             "en_dict_path" => cfg.en_dict_path = val.to_string(),
@@ -138,15 +159,19 @@ pub fn load_config() -> Config {
             _ => {}
         }
     }
+    if cfg.gemini_model=="gemini-2.5-flash"{cfg.gemini_model="gemini-3.5-flash-lite".into();}
+    if legacy { let _=save_config(&cfg); }
     cfg
 }
 
 pub fn save_config(cfg: &Config) -> std::io::Result<()> {
+    for (name,key) in [("Groq",&cfg.groq_api_key),("Gemini",&cfg.gemini_api_key)] {
+        if !key.is_empty() && vault::read(name)!=*key {vault::store(name,key)?;}
+    }
     let content = format!(
         "[SETTINGS]\n\
-profile = {}\ngroq_api_key = {}\ngroq_model = {}\n\
+offline = {}\nexclude = {}\nthreshold = {}\nopacity = {}\naccent = {:06x}\nmic = {}\ncorrections = {}\nmin_prefix = {}\nprofile = {}\ngroq_model = {}\n\
 gemini_enabled = {}\n\
-gemini_api_key = {}\n\
 gemini_model = {}\n\
 ua_dict_path = {}\n\
 en_dict_path = {}\n\
@@ -154,9 +179,8 @@ bar_height = {}\n\
 num_suggestions = {}\n\
 learn_enabled = {}\n\
 smart_punct = {}\n",
-        cfg.profile,cfg.groq_api_key,cfg.groq_model,
+        cfg.offline as u8,cfg.exclude,cfg.threshold,cfg.opacity,cfg.accent,cfg.mic,cfg.corrections as u8,cfg.min_prefix,cfg.profile,cfg.groq_model,
         u8::from(cfg.gemini_enabled),
-        cfg.gemini_api_key,
         cfg.gemini_model,
         cfg.ua_dict_path,
         cfg.en_dict_path,
@@ -165,7 +189,11 @@ smart_punct = {}\n",
         if cfg.learn_enabled { 1 } else { 0 },
         if cfg.smart_punct { 1 } else { 0 },
     );
-    fs::write(config_path(), content)
+    static SAVE: std::sync::Mutex<()>=std::sync::Mutex::new(());
+    let _lock=SAVE.lock().unwrap_or_else(|e|e.into_inner());
+    let tmp=config_path().with_extension("ini.tmp");
+    fs::write(&tmp,content)?;
+    fs::rename(tmp,config_path())
 }
 
 pub fn is_autostart_enabled() -> bool {

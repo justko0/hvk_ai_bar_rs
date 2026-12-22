@@ -20,7 +20,7 @@ pub struct Model {
     today:i64,
 }
 impl Model {
-    pub fn load(c:&Connection,tx:Sender<DbOp>)->Self {
+    pub(super) fn load(c:&Connection,tx:Sender<DbOp>)->Self {
         let mut m=Self {tx:Some(tx),today:day(),..Self::default()};
         if let Ok(mut q)=c.prepare("SELECT k,v,d FROM feedback"){
             if let Ok(rows)=q.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,f64>(1)?,r.get::<_,i64>(2)?))){
@@ -85,7 +85,17 @@ impl Model {
         self.put("stats:chosen".into(),self.value("stats:chosen")+1.0);
         if center {self.put("stats:center".into(),self.value("stats:center")+1.0);}
     }
-    pub fn stats(&self)->String {format!("Вибрано: {} · по центру: {}",self.value("stats:chosen"),self.value("stats:center"))}
+    pub fn measure(&mut self,choices:&[String],word:&str){
+        for (key,hit) in [("samples",true),("one",choices.first().is_some_and(|s|first(s)==word)),("three",choices.iter().take(3).any(|s|first(s)==word))]{
+            if hit{let k=format!("metric:{key}");self.put(k.clone(),self.value(&k)+1.0);}
+        }
+    }
+    pub fn stats(&self)->String{
+        let n=self.value("metric:samples");
+        let rate=|k:&str|100.0*self.value(k)/n.max(1.0);
+        let (clicks,shown)=self.counts();
+        format!("Введено вручну після двох літер: {n}\nTop-1: {:.1}%   Top-3: {:.1}%\nВиборів: {clicks} • Показів: {shown}\nCTR: {:.1}%",rate("metric:one"),rate("metric:three"),100.0*clicks as f64/shown.max(1) as f64)
+    }
     pub fn rerank(&self,list:&mut Vec<String>,prev:&str){
         list.retain(|s| !self.blocked.contains(&first(s)));
         let mut scores:Vec<_>=list.drain(..).enumerate().map(|(i,w)|(self.score(&first(&w),prev,i),w)).collect();
@@ -100,6 +110,7 @@ fn votes(){
     m.vote("привіт","друже",1,true);
     m.rerank(&mut v,"друже");assert_eq!(v[0],"привіт");
     m.hide("привіт");m.rerank(&mut v,"друже");assert_eq!(v,vec!["просто"]);
+    m.measure(&["a".into(),"b".into()],"b");assert_eq!(m.value("metric:one"),0.0);assert_eq!(m.value("metric:three"),1.0);
     m.restore();assert!(m.blocked.is_empty());
     assert_eq!(layout("ghbdsn").unwrap(),"привіт");
 }

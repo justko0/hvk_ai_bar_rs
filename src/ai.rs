@@ -11,6 +11,8 @@ use crate::text::{cap_first, clean_ai_token, detect_lang, Lang, BOS};
 type CacheKey = (String, Lang, usize, Vec<String>);
 
 pub struct AiClient {
+    pause:AtomicU64,
+    pub status:Mutex<String>,
     agent: ureq::Agent,
     cache: Mutex<HashMap<CacheKey, Vec<String>>>,
 }
@@ -18,6 +20,7 @@ pub struct AiClient {
 impl AiClient {
     pub fn new() -> Self {
         Self {
+            pause:AtomicU64::new(0),status:Mutex::new("Запитів ще не було".into()),
             agent: ureq::AgentBuilder::new()
                 .timeout(Duration::from_secs(5))
                 .build(),
@@ -51,6 +54,8 @@ impl AiClient {
             if req_counter.load(Ordering::Acquire) != req_id {
                 return;
             }
+            let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+            if client.pause.load(Ordering::Acquire)>now{return}
             let lang = detect_lang(&words[words.len() - 1]);
             let lang_name = match lang {
                 Lang::Uk => "українською мовою",
@@ -91,12 +96,19 @@ impl AiClient {
                     "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
                 );
                 let mut fetched = Vec::new();
-                if let Ok(resp) = client
+                let response = client
                     .agent
                     .post(&url)
                     .set("x-goog-api-key", api_key.trim())
-                    .send_json(payload)
-                {
+                    .send_json(payload);
+                if let Err(ref error)=response{
+                    let code=match error{ureq::Error::Status(n,_)=>*n,_=>0};
+                    client.pause.store(now+if code==429{60}else{10},Ordering::Release);
+                    if let Ok(mut s)=client.status.lock(){*s=match code{429=>"Ліміт Gemini — пауза 60 с".into(),0=>"Gemini недоступний".into(),_=>format!("Gemini HTTP {code}")}}
+                    return
+                }
+                if let Ok(resp)=response {
+                    if let Ok(mut s)=client.status.lock(){*s="Gemini відповідає".into()}
                     if resp.status() == 200 {
                         if let Ok(val) = resp.into_json::<Value>() {
                             if let Some(parts) = val
@@ -124,6 +136,7 @@ impl AiClient {
                         }
                     }
                 }
+                if req_counter.load(Ordering::Acquire)!=req_id{return}
                 if !fetched.is_empty() {
                     if let Ok(mut c) = client.cache.lock() {
                         if c.len() > 200 {
@@ -162,6 +175,7 @@ impl AiClient {
     }
 
     pub fn clear_cache(&self) {
+        self.pause.store(0,Ordering::Release);
         if let Ok(mut c) = self.cache.lock() {
             c.clear();
         }
