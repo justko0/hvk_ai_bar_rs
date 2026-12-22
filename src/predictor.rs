@@ -1,0 +1,658 @@
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use rusqlite::{params, Connection};
+
+use crate::config::resolve_db_path;
+use crate::text::{cap_first, clean_token, detect_lang, is_dic_word, norm_apos, valid_len, Lang, BOS};
+
+pub const NG_USER_INC: i64 = 5;
+pub const NG_STARTER: i64 = 8;
+const LEARN_NEW_FREQ: i64 = 60;
+const LEARN_BOOST: i64 = 40;
+const MAX_NGRAMS: i64 = 300_000;
+const BUCKET_REBUILD_COOLDOWN: Duration = Duration::from_secs(30);
+
+enum DbOp {
+    Word(String, i64),
+    Ngram(String, String, i64),
+    Stop,
+}
+
+pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS user_words (word TEXT PRIMARY KEY, freq INTEGER);
+         CREATE TABLE IF NOT EXISTS ngrams (ctx TEXT, next TEXT, freq INTEGER, PRIMARY KEY (ctx, next));",
+    )
+}
+
+pub fn clear_learned_memory(db_path: &Path) -> rusqlite::Result<()> {
+    if !db_path.exists() {
+        return Ok(());
+    }
+    let conn = Connection::open(db_path)?;
+    init_schema(&conn)?;
+    conn.execute("DELETE FROM user_words", [])?;
+    conn.execute("DELETE FROM ngrams", [])?;
+    let _ = conn.execute("DELETE FROM word_pairs", []);
+    let _ = conn.execute("DELETE FROM word_trigrams", []);
+    conn.execute_batch("VACUUM;")?;
+    Ok(())
+}
+
+pub struct SwiftPredictor {
+    pub db_path: PathBuf,
+    storage_dir: PathBuf,
+    freq: [HashMap<String, i64>; 2],
+    display: [HashMap<String, String>; 2],
+    sorted_words: [Vec<String>; 2],
+    bucket_cache: HashMap<(usize, char), Vec<String>>,
+    bucket_dirty: HashSet<(usize, char)>,
+    bucket_ts: HashMap<(usize, char), Instant>,
+    ngrams: HashMap<String, HashMap<String, i64>>,
+    ngram_tot: HashMap<String, i64>,
+    pending: HashMap<String, u8>,
+    db_tx: Sender<DbOp>,
+    writer: Option<JoinHandle<()>>,
+}
+
+impl SwiftPredictor {
+    pub fn new(ua_dict_path: &str, en_dict_path: &str) -> Self {
+        let db_path = resolve_db_path(ua_dict_path, en_dict_path);
+        let storage_dir = db_path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let (db_tx, db_rx) = mpsc::channel::<DbOp>();
+        let writer_db_path = db_path.clone();
+        let writer = thread::spawn(move || Self::writer_loop(writer_db_path, db_rx));
+
+        let mut pred = Self {
+            db_path,
+            storage_dir,
+            freq: [HashMap::new(), HashMap::new()],
+            display: [HashMap::new(), HashMap::new()],
+            sorted_words: [Vec::new(), Vec::new()],
+            bucket_cache: HashMap::new(),
+            bucket_dirty: HashSet::new(),
+            bucket_ts: HashMap::new(),
+            ngrams: HashMap::new(),
+            ngram_tot: HashMap::new(),
+            pending: HashMap::new(),
+            db_tx,
+            writer: Some(writer),
+        };
+        pred.load(ua_dict_path, en_dict_path);
+        pred
+    }
+
+    fn writer_loop(db_path: PathBuf, rx: mpsc::Receiver<DbOp>) {
+        let Ok(conn) = Connection::open(db_path) else {
+            return;
+        };
+        let _ = conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
+        let mut pending = 0usize;
+        let mut in_tx = false;
+
+        let commit = |conn: &Connection, in_tx: &mut bool, pending: &mut usize| {
+            if *in_tx {
+                let _ = conn.execute_batch("COMMIT;");
+                *in_tx = false;
+                *pending = 0;
+            }
+        };
+
+        loop {
+            match rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(DbOp::Word(w, f)) => {
+                    if !in_tx {
+                        let _ = conn.execute_batch("BEGIN IMMEDIATE;");
+                        in_tx = true;
+                    }
+                    let _ = conn.execute(
+                        "INSERT INTO user_words (word, freq) VALUES (?1, ?2) \
+                         ON CONFLICT(word) DO UPDATE SET freq = excluded.freq",
+                        params![w, f],
+                    );
+                    pending += 1;
+                    if pending >= 50 {
+                        commit(&conn, &mut in_tx, &mut pending);
+                    }
+                }
+                Ok(DbOp::Ngram(ctx, nxt, f)) => {
+                    if !in_tx {
+                        let _ = conn.execute_batch("BEGIN IMMEDIATE;");
+                        in_tx = true;
+                    }
+                    let _ = conn.execute(
+                        "INSERT INTO ngrams (ctx, next, freq) VALUES (?1, ?2, ?3) \
+                         ON CONFLICT(ctx, next) DO UPDATE SET freq = excluded.freq",
+                        params![ctx, nxt, f],
+                    );
+                    pending += 1;
+                    if pending >= 50 {
+                        commit(&conn, &mut in_tx, &mut pending);
+                    }
+                }
+                Ok(DbOp::Stop) | Err(RecvTimeoutError::Disconnected) => {
+                    commit(&conn, &mut in_tx, &mut pending);
+                    break;
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if pending > 0 {
+                        commit(&conn, &mut in_tx, &mut pending);
+                    }
+                }
+            }
+        }
+    }
+
+    fn set_word(&mut self, lang: Lang, w: &str, f: i64, keep_max: bool, insort: bool) {
+        let li = lang.idx();
+        let Some(first_ch) = w.chars().next() else {
+            return;
+        };
+        if let Some(cur) = self.freq[li].get_mut(w) {
+            if !keep_max || f > *cur {
+                *cur = f;
+                self.bucket_dirty.insert((li, first_ch));
+            }
+        } else {
+            self.freq[li].insert(w.to_string(), f);
+            if insort {
+                let pos = self.sorted_words[li].partition_point(|x| x.as_str() < w);
+                self.sorted_words[li].insert(pos, w.to_string());
+            }
+            self.bucket_dirty.insert((li, first_ch));
+        }
+    }
+
+    fn decode_text(bytes: &[u8]) -> String {
+        if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            return String::from_utf8_lossy(&bytes[3..]).into_owned();
+        }
+        if bytes.starts_with(&[0xFF, 0xFE]) {
+            let (cow, _, _) = encoding_rs::UTF_16LE.decode(&bytes[2..]);
+            return cow.into_owned();
+        }
+        if bytes.starts_with(&[0xFE, 0xFF]) {
+            let (cow, _, _) = encoding_rs::UTF_16BE.decode(&bytes[2..]);
+            return cow.into_owned();
+        }
+        match std::str::from_utf8(bytes) {
+            Ok(s) => s.to_string(),
+            Err(_) => encoding_rs::WINDOWS_1251.decode(bytes).0.into_owned(),
+        }
+    }
+
+    fn read_dic_file(&mut self, path: &Path, forced_lang: Option<Lang>, base_boost: i64) {
+        if !path.is_file() {
+            return;
+        }
+        let Ok(bytes) = fs::read(path) else {
+            return;
+        };
+        let text = Self::decode_text(&bytes);
+        let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        if lines.is_empty() {
+            return;
+        }
+        let flat = lines[0].chars().all(|c| c.is_ascii_digit())
+            || lines.iter().take(50).any(|l| l.contains('/'));
+        let total = lines.len() as i64;
+
+        for (idx, raw) in lines.iter().enumerate() {
+            let mut parts = raw.split('\t');
+            let first = parts.next().unwrap_or("");
+            let orig: String = first
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .map(norm_apos)
+                .collect();
+            let low = orig.to_lowercase();
+            if !valid_len(&low) || orig.chars().all(|c| c.is_ascii_digit()) || !is_dic_word(&low) {
+                continue;
+            }
+            let lang = forced_lang.unwrap_or_else(|| detect_lang(&low));
+            let f = if let Some(wt_str) = parts.next() {
+                if let Ok(wt) = wt_str.trim().parse::<i64>() {
+                    wt + base_boost
+                } else if flat {
+                    5 + base_boost
+                } else {
+                    ((total - idx as i64) / 500).max(1) + base_boost
+                }
+            } else if flat {
+                5 + base_boost
+            } else {
+                ((total - idx as i64) / 500).max(1) + base_boost
+            };
+
+            self.set_word(lang, &low, f, true, false);
+            let li = lang.idx();
+            if orig != low && orig.chars().next().map(char::is_uppercase).unwrap_or(false) {
+                self.display[li].entry(low).or_insert(orig);
+            } else if orig == low {
+                self.display[li].remove(&low);
+            }
+        }
+    }
+
+    fn load(&mut self, ua_dict_path: &str, en_dict_path: &str) {
+        if !ua_dict_path.is_empty() {
+            self.read_dic_file(Path::new(ua_dict_path), Some(Lang::Uk), 0);
+        }
+        if !en_dict_path.is_empty() {
+            self.read_dic_file(Path::new(en_dict_path), Some(Lang::En), 0);
+        }
+        let custom_dic = self.storage_dir.join("custom.dic");
+        self.read_dic_file(&custom_dic, None, 50);
+
+        if let Ok(conn) = Connection::open(&self.db_path) {
+            let _ = init_schema(&conn);
+            Self::migrate_old_tables(&conn);
+            Self::prune_ngrams(&conn);
+
+            if let Ok(mut stmt) = conn.prepare("SELECT word, freq FROM user_words") {
+                if let Ok(rows) =
+                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+                {
+                    for row in rows.flatten() {
+                        let w = clean_token(&row.0);
+                        if valid_len(&w) {
+                            self.set_word(detect_lang(&w), &w, row.1, true, false);
+                        }
+                    }
+                }
+            }
+            if let Ok(mut stmt) = conn.prepare("SELECT ctx, next, freq FROM ngrams") {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                }) {
+                    for row in rows.flatten() {
+                        if !row.0.is_empty() && !row.1.is_empty() {
+                            self.ng_add_mem(&row.0, &row.1, row.2, true);
+                        }
+                    }
+                }
+            }
+        }
+
+        for li in 0..2 {
+            let mut words: Vec<String> = self.freq[li].keys().cloned().collect();
+            words.sort();
+            self.sorted_words[li] = words;
+        }
+    }
+
+    fn migrate_old_tables(conn: &Connection) {
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM ngrams", [], |r| r.get(0))
+            .unwrap_or(0);
+        if count > 0 {
+            return;
+        }
+        let mut tables = HashSet::new();
+        if let Ok(mut stmt) = conn.prepare("SELECT name FROM sqlite_master WHERE type='table'") {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                for name in rows.flatten() {
+                    tables.insert(name);
+                }
+            }
+        }
+        if tables.contains("word_pairs") {
+            let _ = conn.execute(
+                "INSERT OR IGNORE INTO ngrams (ctx, next, freq) \
+                 SELECT prev_word, next_word, freq FROM word_pairs",
+                [],
+            );
+        }
+        if tables.contains("word_trigrams") {
+            let _ = conn.execute(
+                "INSERT OR IGNORE INTO ngrams (ctx, next, freq) \
+                 SELECT w1 || ' ' || w2, w3, freq FROM word_trigrams",
+                [],
+            );
+        }
+    }
+
+    fn prune_ngrams(conn: &Connection) {
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM ngrams", [], |r| r.get(0))
+            .unwrap_or(0);
+        if n > MAX_NGRAMS {
+            if let Ok(cutoff) = conn.query_row::<i64, _, _>(
+                "SELECT freq FROM ngrams ORDER BY freq LIMIT 1 OFFSET ?1",
+                params![n / 2],
+                |r| r.get(0),
+            ) {
+                let _ = conn.execute("DELETE FROM ngrams WHERE freq <= ?1", params![cutoff]);
+            }
+        }
+    }
+
+    fn ng_add_mem(&mut self, ctx: &str, nxt: &str, value: i64, replace: bool) -> i64 {
+        let d = self.ngrams.entry(ctx.to_string()).or_default();
+        let old = d.get(nxt).copied().unwrap_or(0);
+        let new_val = if replace { value } else { old + value };
+        d.insert(nxt.to_string(), new_val);
+        let tot = self.ngram_tot.entry(ctx.to_string()).or_insert(0);
+        *tot += new_val - old;
+        new_val
+    }
+
+    fn is_known(&self, tok: &str) -> bool {
+        tok == BOS || self.freq[0].contains_key(tok) || self.freq[1].contains_key(tok)
+    }
+
+    pub fn learn(&mut self, word: &str, history: &[String]) {
+        let w = clean_token(word);
+        if !valid_len(&w) {
+            return;
+        }
+        let lang = detect_lang(&w);
+        let li = lang.idx();
+        let new_f = match self.freq[li].get(&w).copied() {
+            None => {
+                let cnt = self.pending.entry(w.clone()).or_insert(0);
+                *cnt += 1;
+                if *cnt < 2 {
+                    if self.pending.len() > 3000 {
+                        self.pending.clear();
+                    }
+                    return;
+                }
+                self.pending.remove(&w);
+                LEARN_NEW_FREQ
+            }
+            Some(cur) => cur + LEARN_BOOST,
+        };
+        self.set_word(lang, &w, new_f, false, true);
+        let _ = self.db_tx.send(DbOp::Word(w.clone(), new_f));
+
+        let start = history.len().saturating_sub(3);
+        let hist = &history[start..];
+        for n in 1..=3 {
+            if hist.len() < n {
+                break;
+            }
+            let ctx_slice = &hist[hist.len() - n..];
+            if !ctx_slice.iter().all(|t| self.is_known(t)) {
+                continue;
+            }
+            let ctx = ctx_slice.join(" ");
+            let new_val = self.ng_add_mem(&ctx, &w, NG_USER_INC, false);
+            let _ = self.db_tx.send(DbOp::Ngram(ctx, w.clone(), new_val));
+        }
+    }
+
+    fn next_dist(&self, context: &[String]) -> HashMap<String, f64> {
+        let start = context.len().saturating_sub(3);
+        let ctx = &context[start..];
+        let mut dist: HashMap<String, f64> = HashMap::new();
+        for &(n, wt) in &[(3usize, 0.5f64), (2, 0.3), (1, 0.2)] {
+            if ctx.len() < n {
+                continue;
+            }
+            let key = ctx[ctx.len() - n..].join(" ");
+            if let Some(d) = self.ngrams.get(&key) {
+                let total = (*self.ngram_tot.get(&key).unwrap_or(&1)).max(1) as f64;
+                for (w, &c) in d {
+                    *dist.entry(w.clone()).or_insert(0.0) += wt * (c as f64) / total;
+                }
+            }
+        }
+        dist
+    }
+
+    fn fmt(&self, w: &str, cap: bool) -> String {
+        if w == BOS {
+            return w.to_string();
+        }
+        let li = detect_lang(w).idx();
+        let form = self.display[li].get(w).map(String::as_str).unwrap_or(w);
+        if cap {
+            cap_first(form)
+        } else {
+            form.to_string()
+        }
+    }
+
+    fn extend_phrase(&self, context: &[String], first: &str, max_extra: usize) -> Vec<String> {
+        let mut chain: Vec<String> = context.to_vec();
+        chain.push(first.to_string());
+        let mut extra = Vec::new();
+        for _ in 0..max_extra {
+            if chain.len() < 2 {
+                break;
+            }
+            let key = chain[chain.len() - 2..].join(" ");
+            let Some(d) = self.ngrams.get(&key) else {
+                break;
+            };
+            let total = (*self.ngram_tot.get(&key).unwrap_or(&1)).max(1) as f64;
+            let Some((w, &cnt)) = d.iter().max_by_key(|kv| kv.1) else {
+                break;
+            };
+            if w == BOS || cnt < NG_STARTER || (cnt as f64) / total < 0.6 {
+                break;
+            }
+            extra.push(w.clone());
+            chain.push(w.clone());
+        }
+        extra
+    }
+
+    pub fn predict_next(&self, context: &[String], limit: usize) -> Vec<String> {
+        if context.is_empty() {
+            return Vec::new();
+        }
+        let mut dist = self.next_dist(context);
+        dist.remove(BOS);
+        let mut ranked: Vec<(String, f64)> = dist.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for (w, _) in ranked {
+            if !seen.insert(w.clone()) {
+                continue;
+            }
+            let mut parts = vec![self.fmt(&w, false)];
+            for r in self.extend_phrase(context, &w, 2) {
+                parts.push(self.fmt(&r, false));
+            }
+            out.push(parts.join(" "));
+            if out.len() >= limit {
+                break;
+            }
+        }
+        out
+    }
+
+    fn osa(a: &[char], b: &[char], max_d: usize) -> usize {
+        let (la, lb) = (a.len(), b.len());
+        if la.abs_diff(lb) > max_d {
+            return max_d + 1;
+        }
+        // Усі три буфери мають сталу довжину lb + 1 для безпечного циклічного swap
+        let mut prev2 = vec![0usize; lb + 1];
+        let mut prev: Vec<usize> = (0..=lb).collect();
+        let mut cur = vec![0usize; lb + 1];
+        for i in 1..=la {
+            cur[0] = i;
+            let mut row_min = i;
+            for j in 1..=lb {
+                let cost = usize::from(a[i - 1] != b[j - 1]);
+                let mut v = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+                if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                    v = v.min(prev2[j - 2] + 1);
+                }
+                cur[j] = v;
+                if v < row_min {
+                    row_min = v;
+                }
+            }
+            if row_min > max_d {
+                return max_d + 1;
+            }
+            std::mem::swap(&mut prev2, &mut prev);
+            std::mem::swap(&mut prev, &mut cur);
+        }
+        prev[lb]
+    }
+
+    fn bucket(&mut self, lang: Lang, ch: char) -> &[String] {
+        let key = (lang.idx(), ch);
+        let now = Instant::now();
+        let need_rebuild = !self.bucket_cache.contains_key(&key)
+            || (self.bucket_dirty.contains(&key)
+                && self
+                    .bucket_ts
+                    .get(&key)
+                    .map(|t| now.duration_since(*t) > BUCKET_REBUILD_COOLDOWN)
+                    .unwrap_or(true));
+        if need_rebuild {
+            let li = lang.idx();
+            let freq = &self.freq[li];
+            let words = &self.sorted_words[li];
+            let ch_s = ch.to_string();
+            let hi_key = format!("{ch}\u{10FFFF}");
+            let lo = words.partition_point(|w| w.as_str() < ch_s.as_str());
+            let hi = lo + words[lo..].partition_point(|w| w.as_str() < hi_key.as_str());
+            let mut bucket = words[lo..hi].to_vec();
+            bucket.sort_by(|a, b| freq.get(b).unwrap_or(&0).cmp(freq.get(a).unwrap_or(&0)));
+            bucket.truncate(6000);
+            self.bucket_cache.insert(key, bucket);
+            self.bucket_dirty.remove(&key);
+            self.bucket_ts.insert(key, now);
+        }
+        self.bucket_cache.get(&key).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    pub fn get_prefix_matches(
+        &mut self,
+        prefix: &str,
+        context_words: &[String],
+        limit: usize,
+        cap_start: bool,
+    ) -> Vec<String> {
+        let p = clean_token(prefix);
+        if p.is_empty() {
+            return Vec::new();
+        }
+        let is_cap = cap_start
+            || prefix
+                .chars()
+                .next()
+                .map(char::is_uppercase)
+                .unwrap_or(false);
+        let lang = detect_lang(&p);
+        let li = lang.idx();
+        let dist = if context_words.is_empty() {
+            HashMap::new()
+        } else {
+            self.next_dist(context_words)
+        };
+        let p_chars: Vec<char> = p.chars().collect();
+        let first_ch = p_chars[0];
+
+        let mut pool: Vec<String> = if p_chars.len() == 1 {
+            let mut v: Vec<String> = self.bucket(lang, first_ch).iter().take(250).cloned().collect();
+            let seen_pool: HashSet<String> = v.iter().cloned().collect();
+            for w in dist.keys() {
+                if w != BOS
+                    && !seen_pool.contains(w)
+                    && w.starts_with(first_ch)
+                    && self.freq[li].contains_key(w)
+                {
+                    v.push(w.clone());
+                }
+            }
+            v
+        } else {
+            let words = &self.sorted_words[li];
+            let lo = words.partition_point(|w| w.as_str() < p.as_str());
+            let hi_key = format!("{p}\u{10FFFF}");
+            let hi = lo + words[lo..].partition_point(|w| w.as_str() < hi_key.as_str());
+            words[lo..hi].to_vec()
+        };
+
+        let freq = &self.freq[li];
+        let score_of = |w: &str| -> f64 {
+            *freq.get(w).unwrap_or(&0) as f64 + 20_000.0 * *dist.get(w).unwrap_or(&0.0)
+        };
+        pool.sort_by(|a, b| {
+            score_of(b)
+                .partial_cmp(&score_of(a))
+                .unwrap_or(Ordering::Equal)
+        });
+        pool.truncate(limit);
+
+        let mut seen: HashSet<String> = pool.iter().cloned().collect();
+        let mut results: Vec<String> = pool.into_iter().map(|w| self.fmt(&w, is_cap)).collect();
+
+        if results.len() < limit && p_chars.len() >= 2 {
+            let max_d = if p_chars.len() <= 4 { 1 } else { 2 };
+            let lp = p_chars.len();
+            let candidates: Vec<String> = self.bucket(lang, first_ch).to_vec();
+            let mut fuzzy: Vec<(f32, f64, String)> = Vec::new();
+            for w in candidates {
+                if seen.contains(&w) {
+                    continue;
+                }
+                let wc: Vec<char> = w.chars().collect();
+                let lw = wc.len();
+                let mut d_opt = None;
+                if lw.abs_diff(lp) <= max_d {
+                    let dd = Self::osa(&p_chars, &wc, max_d);
+                    if dd <= max_d {
+                        d_opt = Some(dd as f32);
+                    }
+                }
+                if d_opt.is_none() && lw > lp && Self::osa(&p_chars, &wc[..lp], 1) == 1 {
+                    d_opt = Some(1.5);
+                }
+                if let Some(d) = d_opt {
+                    let sc = *self.freq[li].get(&w).unwrap_or(&0) as f64
+                        + 20_000.0 * *dist.get(&w).unwrap_or(&0.0);
+                    fuzzy.push((d, -sc, w));
+                }
+            }
+            fuzzy.sort_by(|a, b| {
+                a.0.total_cmp(&b.0)
+                    .then_with(|| a.1.total_cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+            for (_, _, w) in fuzzy {
+                if results.len() >= limit {
+                    break;
+                }
+                seen.insert(w.clone());
+                results.push(self.fmt(&w, is_cap));
+            }
+        }
+        results
+    }
+}
+
+impl Drop for SwiftPredictor {
+    fn drop(&mut self) {
+        let _ = self.db_tx.send(DbOp::Stop);
+        if let Some(h) = self.writer.take() {
+            let _ = h.join();
+        }
+    }
+}

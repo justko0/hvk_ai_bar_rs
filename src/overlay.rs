@@ -1,0 +1,1471 @@
+use std::collections::HashSet;
+use std::process::Command;
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU64, AtomicU8, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush,
+    DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect, SelectObject,
+    SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_BOLD,
+    HBRUSH, HDC, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE,
+    VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN,
+    VK_MENU, VK_NEXT, VK_PACKET, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT,
+    VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CallNextHookEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+    DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, KillTimer,
+    LoadCursorW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow, TrackPopupMenu,
+    TranslateMessage, UnhookWindowsHookEx, CS_HREDRAW, CS_VREDRAW, HHOOK, HWND_TOPMOST, IDC_ARROW,
+    IDC_HAND, IDYES, KBDLLHOOKSTRUCT, MB_ICONQUESTION, MB_YESNO, MF_CHECKED, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, MSG, MSLLHOOKSTRUCT, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
+    SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WM_APP, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_MOUSEMOVE, WM_NULL, WM_PAINT, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+
+use crate::ai::AiClient;
+use crate::config::{self, Config};
+use crate::dict_dl;
+use crate::predictor::{self, SwiftPredictor};
+use crate::text::{cap_first, clean_token, is_mid_punct, is_sent_end, is_word_char, Lang, BOS};
+use crate::win_hvk::{
+    self, extract_char_from_vk, find_hvk_window, get_active_language, get_window_rect,
+    paste_text_instantly, wide, WinRect, INJECT_MAGIC,
+};
+
+const fn rgb(r: u8, g: u8, b: u8) -> u32 {
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+const BG_COLOR: u32 = rgb(0x1E, 0x1E, 0x1E);
+const LANG_BG: u32 = rgb(0x25, 0x25, 0x26);
+const BTN_BG: u32 = rgb(0x2D, 0x2D, 0x30);
+const BTN_CENTER_BG: u32 = rgb(0x36, 0x36, 0x3A);
+const BTN_HOVER: u32 = rgb(0x3E, 0x3E, 0x42);
+const CLOSE_HOVER: u32 = rgb(0xC4, 0x2B, 0x1C);
+const TEXT_COLOR: u32 = rgb(0xF3, 0xF3, 0xF3);
+const MUTED_TEXT: u32 = rgb(0xAA, 0xAA, 0xAA);
+const ACCENT_COLOR: u32 = rgb(0x4F, 0xC3, 0xF7);
+const AI_COLOR: u32 = rgb(0xC7, 0x92, 0xEA);
+const PAUSE_COLOR: u32 = rgb(0xFF, 0x8A, 0x80);
+
+const WM_APP_UPDATE: u32 = WM_APP + 1;
+const WM_APP_REPOS: u32 = WM_APP + 2;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_MOUSEACTIVATE: u32 = 0x0021;
+const MA_NOACTIVATE: isize = 3;
+const LLKHF_INJECTED: u32 = 0x10;
+const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+const EVENT_OBJECT_LOCATIONCHANGE: u32 = 0x800B;
+const WINEVENT_OUTOFCONTEXT: u32 = 0;
+const WINEVENT_SKIPOWNPROCESS: u32 = 2;
+
+const TIMER_TRACK_ID: usize = 1;
+const CONTEXT_LIMIT: usize = 30;
+
+// Окремі біти для L/R модифікаторів, щоб відпускання одного не скидало інший
+const MOD_LCTRL: u8 = 1;
+const MOD_RCTRL: u8 = 2;
+const MOD_LALT: u8 = 4;
+const MOD_ALTGR: u8 = 8;
+const MOD_LWIN: u8 = 16;
+const MOD_RWIN: u8 = 32;
+const MOD_SHORTCUT_MASK: u8 = MOD_LCTRL | MOD_RCTRL | MOD_LALT | MOD_LWIN | MOD_RWIN;
+
+const MENU_DOWNLOAD: u32 = 1001;
+const MENU_AUTOSTART: u32 = 1002;
+const MENU_SMART_PUNCT: u32 = 1003;
+const MENU_RESET_MEM: u32 = 1004;
+const MENU_OPEN_CFG: u32 = 1005;
+const MENU_RELOAD: u32 = 1006;
+
+enum InputEvent {
+    Char(char),
+    SmartPunct(char),
+    Backspace,
+    Space,
+    Enter,
+    Nav,
+    Shortcut,
+    ResetHistory,
+    ClickSuggestion(usize),
+    ToggleLearn,
+    SetSmartPunct(bool),
+    SwapPredictor(Box<SwiftPredictor>, Config),
+    ResetMemory(Sender<Result<(), String>>),
+    Quit,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hit {
+    None,
+    Sug(usize),
+    Learn,
+    Settings,
+    Close,
+}
+
+struct UiSnapshot {
+    slots: Vec<String>,
+    ai_set: HashSet<String>,
+    num_suggestions: usize,
+    learning: bool,
+    lang: Lang,
+    status: Option<(String, Instant)>,
+}
+
+struct AppShared {
+    ui: Mutex<UiSnapshot>,
+    cfg: Mutex<Config>,
+    ai: Arc<AiClient>,
+    ai_req_id: Arc<AtomicU64>,
+    tx: Sender<InputEvent>,
+    bar_hwnd: AtomicIsize,
+    hvk_hwnd: AtomicIsize,
+    last_fg_hwnd: AtomicIsize,
+    bar_rect: [AtomicI32; 4],
+    hvk_rect: [AtomicI32; 4],
+    visible: AtomicBool,
+    suspended: AtomicBool,
+    auto_space: AtomicBool,
+    smart_punct: AtomicBool,
+    mods_down: AtomicU8,
+    dl_busy: AtomicBool,
+}
+
+static SHARED: OnceLock<Arc<AppShared>> = OnceLock::new();
+
+struct LocalUi {
+    hover: Hit,
+    tracking_leave: bool,
+    last_scan: Instant,
+    last_geom: Option<WinRect>,
+    kb_hook: HHOOK,
+    ms_hook: HHOOK,
+    fg_hook: HWINEVENTHOOK,
+    loc_hook: HWINEVENTHOOK,
+    worker: Option<JoinHandle<()>>,
+}
+
+static mut LOCAL_UI_PTR: *mut LocalUi = ptr::null_mut();
+
+fn store_rect(target: &[AtomicI32; 4], r: WinRect) {
+    target[0].store(r.left, Ordering::Relaxed);
+    target[1].store(r.top, Ordering::Relaxed);
+    target[2].store(r.right, Ordering::Relaxed);
+    target[3].store(r.bottom, Ordering::Relaxed);
+}
+
+fn load_rect(target: &[AtomicI32; 4]) -> WinRect {
+    WinRect {
+        left: target[0].load(Ordering::Relaxed),
+        top: target[1].load(Ordering::Relaxed),
+        right: target[2].load(Ordering::Relaxed),
+        bottom: target[3].load(Ordering::Relaxed),
+    }
+}
+
+fn arrange_swift_slots(ranked: &[String], num: usize) -> Vec<String> {
+    let mut slots = vec![String::new(); num];
+    let center = num / 2;
+    let mut order = vec![center];
+    for offset in 1..num {
+        if center >= offset {
+            order.push(center - offset);
+        }
+        if center + offset < num {
+            order.push(center + offset);
+        }
+    }
+    for (rank_idx, &slot_idx) in order.iter().enumerate() {
+        if let Some(w) = ranked.get(rank_idx) {
+            slots[slot_idx] = w.clone();
+        }
+    }
+    slots
+}
+
+fn publish_suggestions(shared: &Arc<AppShared>, ranked: Vec<String>, ai_set: HashSet<String>) {
+    if let Ok(mut ui) = shared.ui.lock() {
+        ui.slots = arrange_swift_slots(&ranked, ui.num_suggestions);
+        ui.ai_set = ai_set;
+    }
+    let hwnd = shared.bar_hwnd.load(Ordering::Acquire);
+    if hwnd != 0 {
+        unsafe {
+            PostMessageW(hwnd, WM_APP_UPDATE, 0, 0);
+        }
+    }
+}
+
+fn set_status(shared: &Arc<AppShared>, msg: Option<String>, ttl_secs: u64) {
+    if let Ok(mut ui) = shared.ui.lock() {
+        ui.status = msg.map(|m| (m, Instant::now() + Duration::from_secs(ttl_secs)));
+    }
+    let hwnd = shared.bar_hwnd.load(Ordering::Acquire);
+    if hwnd != 0 {
+        unsafe {
+            PostMessageW(hwnd, WM_APP_UPDATE, 0, 0);
+        }
+    }
+}
+
+struct WorkerState {
+    pred: Option<SwiftPredictor>,
+    cfg: Config,
+    context: Vec<String>,
+    prefix: String,
+    after_space: bool,
+    auto_space: bool,
+    shared: Arc<AppShared>,
+}
+
+impl WorkerState {
+    fn sync_auto_space(&self) {
+        self.shared
+            .auto_space
+            .store(self.auto_space && self.cfg.smart_punct, Ordering::Release);
+    }
+
+    fn clear_prefix(&mut self, clear_history: bool) {
+        self.prefix.clear();
+        if clear_history {
+            self.context.clear();
+        }
+        self.shared.ai_req_id.fetch_add(1, Ordering::AcqRel);
+        self.after_space = false;
+        self.auto_space = false;
+        self.sync_auto_space();
+        publish_suggestions(&self.shared, Vec::new(), HashSet::new());
+    }
+
+    fn append_ctx(&mut self, tok: &str) {
+        if self.cfg.learn_enabled {
+            if let Some(pred) = self.pred.as_mut() {
+                let start = self.context.len().saturating_sub(3);
+                let hist = self.context[start..].to_vec();
+                pred.learn(tok, &hist);
+            }
+        }
+        self.context.push(tok.to_string());
+        if self.context.len() > CONTEXT_LIMIT {
+            self.context.remove(0);
+        }
+    }
+
+    fn trigger_next(&self, snapshot: Vec<String>, req_id: u64) {
+        let caps = snapshot.last().map(String::as_str) == Some(BOS);
+        let mut local = self
+            .pred
+            .as_ref()
+            .map(|p| p.predict_next(&snapshot, self.cfg.num_suggestions))
+            .unwrap_or_default();
+        if caps {
+            local = local.into_iter().map(|w| cap_first(&w)).collect();
+        }
+        publish_suggestions(&self.shared, local.clone(), HashSet::new());
+
+        if local.len() < self.cfg.num_suggestions
+            && self.cfg.learn_enabled
+            && !self.cfg.gemini_api_key.trim().is_empty()
+        {
+            let shared_cb = Arc::clone(&self.shared);
+            self.shared.ai.spawn_fetch(
+                self.cfg.gemini_api_key.clone(),
+                self.cfg.gemini_model.clone(),
+                snapshot,
+                local,
+                self.cfg.num_suggestions,
+                caps,
+                req_id,
+                Arc::clone(&self.shared.ai_req_id),
+                move |merged, ai_set| {
+                    publish_suggestions(&shared_cb, merged, ai_set);
+                },
+            );
+        }
+    }
+
+    fn commit_word(&mut self, word: &str, boundary: &str) {
+        let tok = if word.is_empty() {
+            String::new()
+        } else {
+            clean_token(word)
+        };
+        self.prefix.clear();
+        if !tok.is_empty() {
+            self.append_ctx(&tok);
+        }
+        if boundary == "sentence"
+            && !self.context.is_empty()
+            && self.context.last().map(String::as_str) != Some(BOS)
+        {
+            self.context.push(BOS.to_string());
+        }
+        let req_id = self.shared.ai_req_id.fetch_add(1, Ordering::AcqRel) + 1;
+        let snapshot = self.context.clone();
+        if matches!(boundary, "space" | "sentence") && !snapshot.is_empty() {
+            self.trigger_next(snapshot, req_id);
+        } else {
+            publish_suggestions(&self.shared, Vec::new(), HashSet::new());
+        }
+    }
+
+    fn show_prefix(&mut self) {
+        let cap_start = self.context.last().map(String::as_str) == Some(BOS);
+        let matches = self
+            .pred
+            .as_mut()
+            .map(|p| {
+                p.get_prefix_matches(
+                    &self.prefix,
+                    &self.context,
+                    self.cfg.num_suggestions,
+                    cap_start,
+                )
+            })
+            .unwrap_or_default();
+        publish_suggestions(&self.shared, matches, HashSet::new());
+    }
+
+    fn handle(&mut self, ev: InputEvent) -> bool {
+        match ev {
+            InputEvent::Quit => return false,
+            InputEvent::Shortcut | InputEvent::Nav => {
+                self.clear_prefix(false);
+            }
+            InputEvent::ResetHistory => {
+                self.clear_prefix(true);
+            }
+            InputEvent::ToggleLearn => {
+                self.cfg.learn_enabled = !self.cfg.learn_enabled;
+                if let Ok(mut c) = self.shared.cfg.lock() {
+                    c.learn_enabled = self.cfg.learn_enabled;
+                    let _ = config::save_config(&c);
+                }
+                if let Ok(mut ui) = self.shared.ui.lock() {
+                    ui.learning = self.cfg.learn_enabled;
+                }
+                let hwnd = self.shared.bar_hwnd.load(Ordering::Acquire);
+                if hwnd != 0 {
+                    unsafe { PostMessageW(hwnd, WM_APP_UPDATE, 0, 0) };
+                }
+            }
+            InputEvent::SetSmartPunct(v) => {
+                self.cfg.smart_punct = v;
+                self.shared.smart_punct.store(v, Ordering::Release);
+                self.sync_auto_space();
+            }
+            InputEvent::SwapPredictor(new_pred, new_cfg) => {
+                self.pred = Some(*new_pred);
+                self.cfg = new_cfg;
+                self.shared
+                    .smart_punct
+                    .store(self.cfg.smart_punct, Ordering::Release);
+                self.shared.ai.clear_cache();
+                if let Ok(mut ui) = self.shared.ui.lock() {
+                    ui.num_suggestions = self.cfg.num_suggestions;
+                    ui.learning = self.cfg.learn_enabled;
+                    ui.slots = vec![String::new(); ui.num_suggestions];
+                    ui.ai_set.clear();
+                }
+                self.clear_prefix(true);
+                let hwnd = self.shared.bar_hwnd.load(Ordering::Acquire);
+                if hwnd != 0 {
+                    unsafe { PostMessageW(hwnd, WM_APP_REPOS, 0, 0) };
+                }
+            }
+            InputEvent::ResetMemory(done_tx) => {
+                let db_path = self
+                    .pred
+                    .as_ref()
+                    .map(|p| p.db_path.clone())
+                    .unwrap_or_else(|| {
+                        config::resolve_db_path(&self.cfg.ua_dict_path, &self.cfg.en_dict_path)
+                    });
+                let ua = self.cfg.ua_dict_path.clone();
+                let en = self.cfg.en_dict_path.clone();
+                // Drop старого SwiftPredictor гарантовано завершує writer-потік і закриває SQLite перед VACUUM
+                self.pred = None;
+                let res = predictor::clear_learned_memory(&db_path).map_err(|e| e.to_string());
+                self.pred = Some(SwiftPredictor::new(&ua, &en));
+                self.shared.ai.clear_cache();
+                self.clear_prefix(true);
+                let _ = done_tx.send(res);
+            }
+            InputEvent::ClickSuggestion(idx) => {
+                let chosen = self
+                    .shared
+                    .ui
+                    .lock()
+                    .ok()
+                    .and_then(|ui| ui.slots.get(idx).cloned())
+                    .unwrap_or_default();
+                if chosen.is_empty() {
+                    return true;
+                }
+                let typed = std::mem::take(&mut self.prefix);
+                for part in chosen.split_whitespace() {
+                    let tok = clean_token(part);
+                    if !tok.is_empty() {
+                        self.append_ctx(&tok);
+                    }
+                }
+                let req_id = self.shared.ai_req_id.fetch_add(1, Ordering::AcqRel) + 1;
+                let snapshot = self.context.clone();
+                self.after_space = true;
+                self.auto_space = self.cfg.smart_punct;
+                self.sync_auto_space();
+
+                if !typed.is_empty() && chosen.starts_with(&typed) {
+                    let rest = &chosen[typed.len()..];
+                    paste_text_instantly(&format!("{rest} "), 0);
+                } else {
+                    let bs = typed.chars().count();
+                    paste_text_instantly(&format!("{chosen} "), bs);
+                }
+                self.trigger_next(snapshot, req_id);
+            }
+            InputEvent::Backspace => {
+                let after_space = self.after_space;
+                self.after_space = false;
+                self.auto_space = false;
+                self.sync_auto_space();
+                if !self.prefix.is_empty() {
+                    self.prefix.pop();
+                } else if after_space
+                    && !self.context.is_empty()
+                    && self.context.last().map(String::as_str) != Some(BOS)
+                {
+                    if let Some(prev) = self.context.pop() {
+                        self.prefix = prev;
+                    }
+                }
+                self.shared.ai_req_id.fetch_add(1, Ordering::AcqRel);
+                if !self.prefix.is_empty() {
+                    self.show_prefix();
+                } else {
+                    publish_suggestions(&self.shared, Vec::new(), HashSet::new());
+                }
+            }
+            InputEvent::Space => {
+                self.auto_space = false;
+                self.sync_auto_space();
+                let w = self.prefix.clone();
+                self.commit_word(&w, "space");
+                self.after_space = !w.is_empty();
+            }
+            InputEvent::Enter => {
+                self.after_space = false;
+                self.auto_space = false;
+                self.sync_auto_space();
+                let w = self.prefix.clone();
+                self.commit_word(&w, "sentence");
+            }
+            InputEvent::SmartPunct(ch) => {
+                self.after_space = false;
+                self.auto_space = false;
+                self.sync_auto_space();
+                // Видаляємо попередній пробіл від підказки й вставляємо «знак + пробіл»
+                paste_text_instantly(&format!("{ch} "), 1);
+                let w = self.prefix.clone();
+                self.commit_word(&w, if is_sent_end(ch) { "sentence" } else { "punct" });
+            }
+            InputEvent::Char(ch) => {
+                self.after_space = false;
+                self.auto_space = false;
+                self.sync_auto_space();
+                if is_sent_end(ch) || is_mid_punct(ch) {
+                    let w = self.prefix.clone();
+                    self.commit_word(&w, if is_sent_end(ch) { "sentence" } else { "punct" });
+                } else if is_word_char(ch) {
+                    if self.prefix.is_empty() && matches!(ch, '\'' | '’' | 'ʼ' | '-') {
+                        return true;
+                    }
+                    self.prefix.push(ch);
+                    self.shared.ai_req_id.fetch_add(1, Ordering::AcqRel);
+                    self.show_prefix();
+                } else {
+                    let w = self.prefix.clone();
+                    self.commit_word(&w, "other");
+                }
+            }
+        }
+        true
+    }
+}
+
+unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 {
+        if let Some(sh) = SHARED.get() {
+            if !sh.suspended.load(Ordering::Acquire) {
+                let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
+                if (kb.flags & LLKHF_INJECTED) != 0 && kb.dwExtraInfo == INJECT_MAGIC {
+                    return CallNextHookEx(0, code, wparam, lparam);
+                }
+                let vk = kb.vkCode as u16;
+                let is_down = wparam == WM_KEYDOWN as WPARAM || wparam == WM_SYSKEYDOWN as WPARAM;
+                let is_up = wparam == WM_KEYUP as WPARAM || wparam == WM_SYSKEYUP as WPARAM;
+
+                let mod_bit = match vk {
+                    VK_CONTROL | VK_LCONTROL => MOD_LCTRL,
+                    VK_RCONTROL => MOD_RCTRL,
+                    VK_MENU | VK_LMENU => MOD_LALT,
+                    VK_RMENU => MOD_ALTGR,
+                    VK_LWIN => MOD_LWIN,
+                    VK_RWIN => MOD_RWIN,
+                    _ => 0,
+                };
+                if mod_bit != 0 {
+                    if is_down {
+                        sh.mods_down.fetch_or(mod_bit, Ordering::Relaxed);
+                    } else if is_up {
+                        sh.mods_down.fetch_and(!mod_bit, Ordering::Relaxed);
+                    }
+                    return CallNextHookEx(0, code, wparam, lparam);
+                }
+                if !is_down || matches!(vk, VK_SHIFT | VK_LSHIFT | VK_RSHIFT | VK_CAPITAL) {
+                    return CallNextHookEx(0, code, wparam, lparam);
+                }
+
+                let mods = sh.mods_down.load(Ordering::Relaxed);
+                let shortcut = (mods & MOD_SHORTCUT_MASK) != 0 && (mods & MOD_ALTGR) == 0;
+                if shortcut {
+                    let _ = sh.tx.send(InputEvent::Shortcut);
+                    return CallNextHookEx(0, code, wparam, lparam);
+                }
+
+                match vk {
+                    VK_BACK => {
+                        let _ = sh.tx.send(InputEvent::Backspace);
+                    }
+                    VK_SPACE => {
+                        let _ = sh.tx.send(InputEvent::Space);
+                    }
+                    VK_RETURN => {
+                        let _ = sh.tx.send(InputEvent::Enter);
+                    }
+                    VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END | VK_PRIOR
+                    | VK_NEXT | VK_ESCAPE | VK_TAB | VK_DELETE => {
+                        let _ = sh.tx.send(InputEvent::Nav);
+                    }
+                    _ => {
+                        let altgr = (mods & MOD_ALTGR) != 0;
+                        // Підтримка VK_PACKET для Unicode-вводу з Hot Virtual Keyboard
+                        let ch_opt = if vk == VK_PACKET {
+                            char::from_u32(kb.scanCode).filter(|&c| c as u32 >= 32)
+                        } else {
+                            extract_char_from_vk(kb.vkCode, kb.scanCode, altgr)
+                        };
+                        if let Some(ch) = ch_opt {
+                            if sh.auto_space.load(Ordering::Acquire)
+                                && sh.smart_punct.load(Ordering::Acquire)
+                                && (is_sent_end(ch) || is_mid_punct(ch))
+                            {
+                                let _ = sh.tx.send(InputEvent::SmartPunct(ch));
+                                return 1;
+                            }
+                            let _ = sh.tx.send(InputEvent::Char(ch));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    CallNextHookEx(0, code, wparam, lparam)
+}
+
+unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 && wparam == WM_LBUTTONDOWN as WPARAM {
+        if let Some(sh) = SHARED.get() {
+            if !sh.suspended.load(Ordering::Acquire) {
+                let ms = &*(lparam as *const MSLLHOOKSTRUCT);
+                let hvk = load_rect(&sh.hvk_rect);
+                let bar = load_rect(&sh.bar_rect);
+                let in_hvk = hvk.width() > 0 && hvk.contains(ms.pt.x, ms.pt.y);
+                let in_bar = sh.visible.load(Ordering::Acquire) && bar.contains(ms.pt.x, ms.pt.y);
+                if !in_hvk && !in_bar {
+                    let _ = sh.tx.send(InputEvent::ResetHistory);
+                }
+            }
+        }
+    }
+    CallNextHookEx(0, code, wparam, lparam)
+}
+
+unsafe extern "system" fn win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _tid: u32,
+    _ms: u32,
+) {
+    let Some(sh) = SHARED.get() else {
+        return;
+    };
+    if event == EVENT_SYSTEM_FOREGROUND {
+        let bar = sh.bar_hwnd.load(Ordering::Relaxed);
+        let hvk = sh.hvk_hwnd.load(Ordering::Relaxed);
+        let prev = sh.last_fg_hwnd.load(Ordering::Relaxed);
+        if hwnd != 0 && hwnd != bar && hwnd != hvk && hwnd != prev {
+            sh.last_fg_hwnd.store(hwnd, Ordering::Relaxed);
+            sh.mods_down.store(0, Ordering::Release);
+            let _ = sh.tx.send(InputEvent::ResetHistory);
+        }
+    } else if event == EVENT_OBJECT_LOCATIONCHANGE
+        && id_object == 0
+        && id_child == 0
+        && hwnd == sh.hvk_hwnd.load(Ordering::Relaxed)
+    {
+        let bar = sh.bar_hwnd.load(Ordering::Relaxed);
+        if bar != 0 {
+            PostMessageW(bar, WM_APP_REPOS, 0, 0);
+        }
+    }
+}
+
+struct Layout {
+    lang: RECT,
+    sugs: Vec<RECT>,
+    learn: RECT,
+    settings: RECT,
+    close: RECT,
+}
+
+fn compute_layout(w: i32, h: i32, num_sugs: usize, scale: f32) -> Layout {
+    let pad = (2.0 * scale).round() as i32;
+    let py = (3.0 * scale).round() as i32;
+    let btn_w = (36.0 * scale).round() as i32;
+    let lang = RECT {
+        left: pad,
+        top: py,
+        right: pad + btn_w,
+        bottom: h - py,
+    };
+    let close = RECT {
+        left: w - pad - btn_w,
+        top: py,
+        right: w - pad,
+        bottom: h - py,
+    };
+    let settings = RECT {
+        left: close.left - pad - btn_w,
+        top: py,
+        right: close.left - pad,
+        bottom: h - py,
+    };
+    let learn = RECT {
+        left: settings.left - pad - btn_w,
+        top: py,
+        right: settings.left - pad,
+        bottom: h - py,
+    };
+    let area_l = lang.right + pad;
+    let area_r = learn.left - pad;
+    let avail = (area_r - area_l).max(0);
+    let mut sugs = Vec::with_capacity(num_sugs);
+    if num_sugs > 0 && avail > 0 {
+        let gap = pad;
+        let slot_w = (avail - gap * (num_sugs as i32 - 1)) / num_sugs as i32;
+        let mut x = area_l;
+        for i in 0..num_sugs {
+            let right = if i + 1 == num_sugs { area_r } else { x + slot_w };
+            sugs.push(RECT {
+                left: x,
+                top: py,
+                right,
+                bottom: h - py,
+            });
+            x = right + gap;
+        }
+    }
+    Layout {
+        lang,
+        sugs,
+        learn,
+        settings,
+        close,
+    }
+}
+
+fn in_rect(r: &RECT, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+fn hit_test(layout: &Layout, x: i32, y: i32) -> Hit {
+    if in_rect(&layout.close, x, y) {
+        return Hit::Close;
+    }
+    if in_rect(&layout.settings, x, y) {
+        return Hit::Settings;
+    }
+    if in_rect(&layout.learn, x, y) {
+        return Hit::Learn;
+    }
+    for (i, r) in layout.sugs.iter().enumerate() {
+        if in_rect(r, x, y) {
+            return Hit::Sug(i);
+        }
+    }
+    Hit::None
+}
+
+unsafe fn fill_rect_color(hdc: HDC, r: &RECT, color: u32) {
+    let br: HBRUSH = CreateSolidBrush(color);
+    FillRect(hdc, r, br);
+    DeleteObject(br);
+}
+
+unsafe fn draw_centered_text(hdc: HDC, r: &RECT, text: &str, color: u32) {
+    if text.is_empty() {
+        return;
+    }
+    let mut rc = *r;
+    let mut buf: Vec<u16> = text.encode_utf16().collect();
+    SetTextColor(hdc, color);
+    DrawTextW(
+        hdc,
+        buf.as_mut_ptr(),
+        buf.len() as i32,
+        &mut rc,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+}
+
+unsafe fn paint_bar(hwnd: HWND, sh: &Arc<AppShared>, local: &LocalUi) {
+    let mut ps = std::mem::zeroed::<PAINTSTRUCT>();
+    let hdc = BeginPaint(hwnd, &mut ps);
+    let mut client = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    GetClientRect(hwnd, &mut client);
+    let w = client.right;
+    let h = client.bottom;
+    if w <= 0 || h <= 0 {
+        EndPaint(hwnd, &mut ps);
+        return;
+    }
+
+    let mem_dc = CreateCompatibleDC(hdc);
+    let bmp = CreateCompatibleBitmap(hdc, w, h);
+    let old_bmp = SelectObject(mem_dc, bmp);
+    fill_rect_color(mem_dc, &client, BG_COLOR);
+    SetBkMode(mem_dc, 1); // TRANSPARENT
+
+    let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+    let scale = dpi / 96.0;
+    let font_main = CreateFontW(
+        -(15.0 * scale).round() as i32,
+        0,
+        0,
+        0,
+        FW_BOLD as i32,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET as u32,
+        OUT_DEFAULT_PRECIS as u32,
+        CLIP_DEFAULT_PRECIS as u32,
+        CLEARTYPE_QUALITY as u32,
+        (DEFAULT_PITCH | FF_SWISS) as u32,
+        wide("Segoe UI").as_ptr(),
+    );
+    let font_small = CreateFontW(
+        -(12.0 * scale).round() as i32,
+        0,
+        0,
+        0,
+        FW_BOLD as i32,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET as u32,
+        OUT_DEFAULT_PRECIS as u32,
+        CLIP_DEFAULT_PRECIS as u32,
+        CLEARTYPE_QUALITY as u32,
+        (DEFAULT_PITCH | FF_SWISS) as u32,
+        wide("Segoe UI").as_ptr(),
+    );
+    let font_emoji = CreateFontW(
+        -(14.0 * scale).round() as i32,
+        0,
+        0,
+        0,
+        FW_BOLD as i32,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET as u32,
+        OUT_DEFAULT_PRECIS as u32,
+        CLIP_DEFAULT_PRECIS as u32,
+        CLEARTYPE_QUALITY as u32,
+        (DEFAULT_PITCH | FF_SWISS) as u32,
+        wide("Segoe UI Emoji").as_ptr(),
+    );
+
+    let (slots, ai_set, num_sugs, learning, lang, status_text) = {
+        let ui = sh.ui.lock().unwrap();
+        let st = ui.status.as_ref().and_then(|(s, until)| {
+            if Instant::now() < *until {
+                Some(s.clone())
+            } else {
+                None
+            }
+        });
+        (
+            ui.slots.clone(),
+            ui.ai_set.clone(),
+            ui.num_suggestions,
+            ui.learning,
+            ui.lang,
+            st,
+        )
+    };
+    let layout = compute_layout(w, h, num_sugs, scale);
+
+    // Мова
+    fill_rect_color(mem_dc, &layout.lang, LANG_BG);
+    let old_font = SelectObject(mem_dc, font_small);
+    draw_centered_text(mem_dc, &layout.lang, lang.badge(), ACCENT_COLOR);
+
+    // Підказки або статус
+    SelectObject(mem_dc, font_main);
+    if let Some(st) = status_text {
+        let py = (3.0 * scale).round() as i32;
+        let px = (4.0 * scale).round() as i32;
+        let r = RECT {
+            left: layout.lang.right + px,
+            top: py,
+            right: layout.learn.left - px,
+            bottom: h - py,
+        };
+        fill_rect_color(mem_dc, &r, BTN_BG);
+        draw_centered_text(mem_dc, &r, &st, ACCENT_COLOR);
+    } else {
+        let center = num_sugs / 2;
+        for (i, r) in layout.sugs.iter().enumerate() {
+            let bg = if local.hover == Hit::Sug(i) {
+                BTN_HOVER
+            } else if i == center {
+                BTN_CENTER_BG
+            } else {
+                BTN_BG
+            };
+            fill_rect_color(mem_dc, r, bg);
+            if let Some(word) = slots.get(i) {
+                if !word.is_empty() {
+                    let fg = if ai_set.contains(&word.to_lowercase()) {
+                        AI_COLOR
+                    } else if i == center {
+                        ACCENT_COLOR
+                    } else {
+                        TEXT_COLOR
+                    };
+                    draw_centered_text(mem_dc, r, word, fg);
+                }
+            }
+        }
+    }
+
+    // Кнопки справа
+    SelectObject(mem_dc, font_emoji);
+    fill_rect_color(
+        mem_dc,
+        &layout.learn,
+        if local.hover == Hit::Learn {
+            BTN_HOVER
+        } else {
+            BTN_BG
+        },
+    );
+    draw_centered_text(
+        mem_dc,
+        &layout.learn,
+        if learning { "🧠" } else { "⏸" },
+        if learning { ACCENT_COLOR } else { PAUSE_COLOR },
+    );
+
+    SelectObject(mem_dc, font_main);
+    fill_rect_color(
+        mem_dc,
+        &layout.settings,
+        if local.hover == Hit::Settings {
+            BTN_HOVER
+        } else {
+            BTN_BG
+        },
+    );
+    draw_centered_text(mem_dc, &layout.settings, "⚙", MUTED_TEXT);
+
+    fill_rect_color(
+        mem_dc,
+        &layout.close,
+        if local.hover == Hit::Close {
+            CLOSE_HOVER
+        } else {
+            BTN_BG
+        },
+    );
+    draw_centered_text(
+        mem_dc,
+        &layout.close,
+        "✕",
+        if local.hover == Hit::Close {
+            TEXT_COLOR
+        } else {
+            MUTED_TEXT
+        },
+    );
+
+    BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+    SelectObject(mem_dc, old_font);
+    SelectObject(mem_dc, old_bmp);
+    DeleteObject(font_main);
+    DeleteObject(font_small);
+    DeleteObject(font_emoji);
+    DeleteObject(bmp);
+    DeleteDC(mem_dc);
+    EndPaint(hwnd, &mut ps);
+}
+
+fn spawn_download_and_reload(sh: Arc<AppShared>) {
+    if sh.dl_busy.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    set_status(&sh, Some("Завантаження словників...".into()), 60);
+    thread::spawn(move || {
+        let cur_cfg = sh.cfg.lock().unwrap().clone();
+        let target_dir = if !cur_cfg.ua_dict_path.is_empty() {
+            std::path::Path::new(&cur_cfg.ua_dict_path)
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(config::base_dir)
+        } else {
+            config::base_dir()
+        };
+        let sh_cb = Arc::clone(&sh);
+        let res = dict_dl::download_and_build_best_dict(&target_dir, move |msg| {
+            set_status(&sh_cb, Some(msg.to_string()), 60);
+        });
+        match res {
+            Ok(d) => {
+                let mut updated = cur_cfg;
+                if !d.uk_path.is_empty() {
+                    updated.ua_dict_path = d.uk_path;
+                }
+                if !d.en_path.is_empty() {
+                    updated.en_dict_path = d.en_path;
+                }
+                let _ = config::save_config(&updated);
+                if let Ok(mut c) = sh.cfg.lock() {
+                    *c = updated.clone();
+                }
+                let new_pred = SwiftPredictor::new(&updated.ua_dict_path, &updated.en_dict_path);
+                let _ = sh.tx.send(InputEvent::SwapPredictor(Box::new(new_pred), updated));
+                set_status(
+                    &sh,
+                    Some(format!("Готово! UA: {}, EN: {}", d.uk_count, d.en_count)),
+                    5,
+                );
+            }
+            Err(err) => {
+                set_status(&sh, Some(format!("Помилка: {err}")), 8);
+            }
+        }
+        sh.dl_busy.store(false, Ordering::Release);
+    });
+}
+
+unsafe fn show_settings_menu(hwnd: HWND, sh: &Arc<AppShared>) {
+    let menu = CreatePopupMenu();
+    let autostart = config::is_autostart_enabled();
+    let smart_punct = sh.smart_punct.load(Ordering::Acquire);
+
+    AppendMenuW(
+        menu,
+        MF_STRING,
+        MENU_DOWNLOAD as usize,
+        wide("Завантажити / оновити UA + EN словники").as_ptr(),
+    );
+    AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+    AppendMenuW(
+        menu,
+        MF_STRING | if autostart { MF_CHECKED } else { MF_UNCHECKED },
+        MENU_AUTOSTART as usize,
+        wide("Автозапуск із Windows").as_ptr(),
+    );
+    AppendMenuW(
+        menu,
+        MF_STRING | if smart_punct { MF_CHECKED } else { MF_UNCHECKED },
+        MENU_SMART_PUNCT as usize,
+        wide("Розумна пунктуація («слово ,» → «слово, »)").as_ptr(),
+    );
+    AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+    AppendMenuW(
+        menu,
+        MF_STRING,
+        MENU_OPEN_CFG as usize,
+        wide("Відкрити config.ini (API ключ, модель, кількість)").as_ptr(),
+    );
+    AppendMenuW(
+        menu,
+        MF_STRING,
+        MENU_RELOAD as usize,
+        wide("Перезавантажити config.ini та словники").as_ptr(),
+    );
+    AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+    AppendMenuW(
+        menu,
+        MF_STRING,
+        MENU_RESET_MEM as usize,
+        wide("Скинути навчену пам'ять").as_ptr(),
+    );
+
+    let mut pt = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut pt);
+    SetForegroundWindow(hwnd);
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        ptr::null(),
+    ) as u32;
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+
+    match cmd {
+        MENU_DOWNLOAD => spawn_download_and_reload(Arc::clone(sh)),
+        MENU_AUTOSTART => config::set_autostart(!autostart),
+        MENU_SMART_PUNCT => {
+            let next = !smart_punct;
+            if let Ok(mut c) = sh.cfg.lock() {
+                c.smart_punct = next;
+                let _ = config::save_config(&c);
+            }
+            let _ = sh.tx.send(InputEvent::SetSmartPunct(next));
+        }
+        MENU_OPEN_CFG => {
+            let _ = Command::new("notepad.exe")
+                .arg(config::config_path())
+                .spawn();
+        }
+        MENU_RELOAD => {
+            let sh_bg = Arc::clone(sh);
+            set_status(&sh_bg, Some("Перезавантаження...".into()), 15);
+            thread::spawn(move || {
+                let new_cfg = config::load_config();
+                if let Ok(mut c) = sh_bg.cfg.lock() {
+                    *c = new_cfg.clone();
+                }
+                let pred = SwiftPredictor::new(&new_cfg.ua_dict_path, &new_cfg.en_dict_path);
+                let _ = sh_bg
+                    .tx
+                    .send(InputEvent::SwapPredictor(Box::new(pred), new_cfg));
+                set_status(&sh_bg, Some("Конфіг і словники оновлено".into()), 3);
+            });
+        }
+        MENU_RESET_MEM => {
+            let ans = MessageBoxW(
+                hwnd,
+                wide("Видалити всі вивчені слова та фрази?").as_ptr(),
+                wide("Скинути пам'ять").as_ptr(),
+                MB_YESNO | MB_ICONQUESTION,
+            );
+            if ans == IDYES {
+                let (dtx, drx) = mpsc::channel();
+                let _ = sh.tx.send(InputEvent::ResetMemory(dtx));
+                let sh_bg = Arc::clone(sh);
+                thread::spawn(move || match drx.recv_timeout(Duration::from_secs(10)) {
+                    Ok(Ok(())) => set_status(&sh_bg, Some("Пам'ять скинуто".into()), 4),
+                    Ok(Err(e)) => set_status(&sh_bg, Some(format!("Помилка: {e}")), 6),
+                    Err(_) => set_status(&sh_bg, Some("Таймаут скидання".into()), 4),
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+unsafe fn reposition_to_rect(hwnd: HWND, sh: &Arc<AppShared>, local: &mut LocalUi, r: WinRect) {
+    let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+    let base_h = sh.cfg.lock().map(|c| c.bar_height).unwrap_or(38) as f32;
+    let bar_h = (base_h * dpi / 96.0).round() as i32;
+    let bar_y = (r.top - bar_h).max(0);
+    let bar_rect = WinRect {
+        left: r.left,
+        top: bar_y,
+        right: r.right,
+        bottom: bar_y + bar_h,
+    };
+    store_rect(&sh.hvk_rect, r);
+    store_rect(&sh.bar_rect, bar_rect);
+    if local.last_geom != Some(bar_rect) {
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            bar_rect.left,
+            bar_rect.top,
+            bar_rect.width(),
+            bar_rect.height(),
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        local.last_geom = Some(bar_rect);
+        InvalidateRect(hwnd, ptr::null(), 0);
+    }
+    if !sh.visible.swap(true, Ordering::AcqRel) {
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+}
+
+unsafe fn track_hvk(hwnd: HWND, sh: &Arc<AppShared>, local: &mut LocalUi, allow_scan: bool) {
+    let cur_lang = get_active_language();
+    let lang_changed = if let Ok(mut ui) = sh.ui.lock() {
+        let ch = ui.lang != cur_lang;
+        ui.lang = cur_lang;
+        let expired = ui
+            .status
+            .as_ref()
+            .map(|(_, until)| Instant::now() >= *until)
+            .unwrap_or(false);
+        if expired {
+            ui.status = None;
+        }
+        ch || expired
+    } else {
+        false
+    };
+    if lang_changed {
+        InvalidateRect(hwnd, ptr::null(), 0);
+    }
+
+    let mut found = None;
+    let cur_hvk = sh.hvk_hwnd.load(Ordering::Relaxed);
+    if cur_hvk != 0 {
+        if let Some(r) = get_window_rect(cur_hvk) {
+            if r.width() > 200 && r.height() > 80 {
+                found = Some((cur_hvk, r));
+            }
+        }
+    }
+    if found.is_none() && allow_scan && local.last_scan.elapsed() >= Duration::from_millis(350) {
+        local.last_scan = Instant::now();
+        found = find_hvk_window();
+    }
+
+    if let Some((h, r)) = found {
+        sh.hvk_hwnd.store(h, Ordering::Relaxed);
+        reposition_to_rect(hwnd, sh, local, r);
+    } else {
+        sh.hvk_hwnd.store(0, Ordering::Relaxed);
+        store_rect(&sh.hvk_rect, WinRect::default());
+        if sh.visible.swap(false, Ordering::AcqRel) {
+            ShowWindow(hwnd, SW_HIDE);
+            local.last_geom = None;
+        }
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let Some(sh) = SHARED.get() else {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    };
+    let local_ptr = LOCAL_UI_PTR;
+    if local_ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let local = &mut *local_ptr;
+
+    match msg {
+        WM_MOUSEACTIVATE => MA_NOACTIVATE,
+        WM_ERASEBKGND => 1,
+        WM_APP_UPDATE => {
+            InvalidateRect(hwnd, ptr::null(), 0);
+            0
+        }
+        WM_APP_REPOS => {
+            track_hvk(hwnd, sh, local, false);
+            0
+        }
+        WM_TIMER => {
+            if wparam == TIMER_TRACK_ID {
+                track_hvk(hwnd, sh, local, true);
+            }
+            0
+        }
+        WM_PAINT => {
+            paint_bar(hwnd, sh, local);
+            0
+        }
+        WM_SETCURSOR => {
+            let cursor = if local.hover != Hit::None {
+                LoadCursorW(0, IDC_HAND)
+            } else {
+                LoadCursorW(0, IDC_ARROW)
+            };
+            SetCursor(cursor);
+            1
+        }
+        WM_MOUSEMOVE => {
+            if !local.tracking_leave {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                TrackMouseEvent(&mut tme);
+                local.tracking_leave = true;
+            }
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let mut client = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            GetClientRect(hwnd, &mut client);
+            let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+            let num_sugs = sh.ui.lock().map(|u| u.num_suggestions).unwrap_or(3);
+            let hit = hit_test(
+                &compute_layout(client.right, client.bottom, num_sugs, dpi / 96.0),
+                x,
+                y,
+            );
+            if hit != local.hover {
+                local.hover = hit;
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
+            0
+        }
+        WM_MOUSELEAVE => {
+            local.tracking_leave = false;
+            if local.hover != Hit::None {
+                local.hover = Hit::None;
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
+            0
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let mut client = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            GetClientRect(hwnd, &mut client);
+            let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+            let num_sugs = sh.ui.lock().map(|u| u.num_suggestions).unwrap_or(3);
+            match hit_test(
+                &compute_layout(client.right, client.bottom, num_sugs, dpi / 96.0),
+                x,
+                y,
+            ) {
+                Hit::Sug(idx) => {
+                    let _ = sh.tx.send(InputEvent::ClickSuggestion(idx));
+                }
+                Hit::Learn => {
+                    let _ = sh.tx.send(InputEvent::ToggleLearn);
+                }
+                Hit::Settings => show_settings_menu(hwnd, sh),
+                Hit::Close => {
+                    DestroyWindow(hwnd);
+                }
+                Hit::None => {}
+            }
+            0
+        }
+        WM_DESTROY => {
+            KillTimer(hwnd, TIMER_TRACK_ID);
+            if local.kb_hook != 0 {
+                UnhookWindowsHookEx(local.kb_hook);
+            }
+            if local.ms_hook != 0 {
+                UnhookWindowsHookEx(local.ms_hook);
+            }
+            if local.fg_hook != 0 {
+                UnhookWinEvent(local.fg_hook);
+            }
+            if local.loc_hook != 0 {
+                UnhookWinEvent(local.loc_hook);
+            }
+            let _ = sh.tx.send(InputEvent::Quit);
+            if let Some(w) = local.worker.take() {
+                let _ = w.join();
+            }
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+pub fn run(cfg: Config, pred: SwiftPredictor) -> Result<(), String> {
+    let (tx, rx) = mpsc::channel::<InputEvent>();
+    let ui = UiSnapshot {
+        slots: vec![String::new(); cfg.num_suggestions],
+        ai_set: HashSet::new(),
+        num_suggestions: cfg.num_suggestions,
+        learning: cfg.learn_enabled,
+        lang: win_hvk::get_active_language(),
+        status: None,
+    };
+    let shared = Arc::new(AppShared {
+        ui: Mutex::new(ui),
+        cfg: Mutex::new(cfg.clone()),
+        ai: Arc::new(AiClient::new()),
+        ai_req_id: Arc::new(AtomicU64::new(0)),
+        tx,
+        bar_hwnd: AtomicIsize::new(0),
+        hvk_hwnd: AtomicIsize::new(0),
+        last_fg_hwnd: AtomicIsize::new(0),
+        bar_rect: [
+            AtomicI32::new(0),
+            AtomicI32::new(0),
+            AtomicI32::new(0),
+            AtomicI32::new(0),
+        ],
+        hvk_rect: [
+            AtomicI32::new(0),
+            AtomicI32::new(0),
+            AtomicI32::new(0),
+            AtomicI32::new(0),
+        ],
+        visible: AtomicBool::new(false),
+        suspended: AtomicBool::new(false),
+        auto_space: AtomicBool::new(false),
+        smart_punct: AtomicBool::new(cfg.smart_punct),
+        mods_down: AtomicU8::new(0),
+        dl_busy: AtomicBool::new(false),
+    });
+    let _ = SHARED.set(Arc::clone(&shared));
+
+    let worker_shared = Arc::clone(&shared);
+    let worker = thread::spawn(move || {
+        let mut st = WorkerState {
+            pred: Some(pred),
+            cfg,
+            context: Vec::new(),
+            prefix: String::new(),
+            after_space: false,
+            auto_space: false,
+            shared: worker_shared,
+        };
+        while let Ok(ev) = rx.recv() {
+            if !st.handle(ev) {
+                break;
+            }
+        }
+    });
+
+    let mut local = Box::new(LocalUi {
+        hover: Hit::None,
+        tracking_leave: false,
+        last_scan: Instant::now() - Duration::from_secs(10),
+        last_geom: None,
+        kb_hook: 0,
+        ms_hook: 0,
+        fg_hook: 0,
+        loc_hook: 0,
+        worker: Some(worker),
+    });
+    unsafe {
+        LOCAL_UI_PTR = &mut *local;
+        let hinst = GetModuleHandleW(ptr::null());
+        let cls_name = wide("HVK_AI_Bar_Class");
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(wndproc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: 0,
+            hCursor: LoadCursorW(0, IDC_ARROW),
+            hbrBackground: 0,
+            lpszMenuName: ptr::null(),
+            lpszClassName: cls_name.as_ptr(),
+            hIconSm: 0,
+        };
+        if RegisterClassExW(&wc) == 0 {
+            LOCAL_UI_PTR = ptr::null_mut();
+            return Err("Не вдалося зареєструвати клас вікна".into());
+        }
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            cls_name.as_ptr(),
+            wide("HVK AI Bar").as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            400,
+            38,
+            0,
+            0,
+            hinst,
+            ptr::null(),
+        );
+        if hwnd == 0 {
+            LOCAL_UI_PTR = ptr::null_mut();
+            return Err("Не вдалося створити вікно бару".into());
+        }
+        shared.bar_hwnd.store(hwnd, Ordering::Release);
+
+        local.kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_hook_proc), hinst, 0);
+        local.ms_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), hinst, 0);
+        local.fg_hook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            0,
+            Some(win_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
+        local.loc_hook = SetWinEventHook(
+            EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_OBJECT_LOCATIONCHANGE,
+            0,
+            Some(win_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
+
+        SetTimer(hwnd, TIMER_TRACK_ID, 300, None);
+        track_hvk(hwnd, &shared, &mut local, true);
+
+        let mut msg = std::mem::zeroed::<MSG>();
+        while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        LOCAL_UI_PTR = ptr::null_mut();
+    }
+    Ok(())
+}

@@ -1,0 +1,174 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use crate::text::{cap_first, clean_ai_token, detect_lang, Lang, BOS};
+
+type CacheKey = (String, Lang, usize, Vec<String>);
+
+pub struct AiClient {
+    agent: ureq::Agent,
+    cache: Mutex<HashMap<CacheKey, Vec<String>>>,
+}
+
+impl AiClient {
+    pub fn new() -> Self {
+        Self {
+            agent: ureq::AgentBuilder::new()
+                .timeout(Duration::from_secs(5))
+                .build(),
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_fetch(
+        self: &Arc<Self>,
+        api_key: String,
+        model: String,
+        recent_words: Vec<String>,
+        existing_local: Vec<String>,
+        num_suggestions: usize,
+        caps: bool,
+        req_id: u64,
+        req_counter: Arc<AtomicU64>,
+        on_done: impl FnOnce(Vec<String>, HashSet<String>) + Send + 'static,
+    ) {
+        let needed = num_suggestions.saturating_sub(existing_local.len());
+        let words: Vec<String> = recent_words.into_iter().filter(|w| w != BOS).collect();
+        let start = words.len().saturating_sub(8);
+        let words = words[start..].to_vec();
+        if words.is_empty() || api_key.trim().is_empty() || needed == 0 {
+            return;
+        }
+        let client = Arc::clone(self);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            if req_counter.load(Ordering::Acquire) != req_id {
+                return;
+            }
+            let lang = detect_lang(&words[words.len() - 1]);
+            let lang_name = match lang {
+                Lang::Uk => "українською мовою",
+                Lang::En => "англійською мовою (English)",
+            };
+            let phrase = words.join(" ");
+            let exclude: Vec<String> = existing_local
+                .iter()
+                .filter_map(|w| w.split_whitespace().next().map(str::to_string))
+                .collect();
+            let cache_key = (phrase.clone(), lang, needed, exclude.clone());
+
+            let cached = client
+                .cache
+                .lock()
+                .ok()
+                .and_then(|c| c.get(&cache_key).cloned());
+
+            let ai_words = if let Some(hit) = cached {
+                hit
+            } else {
+                let exclude_note = if exclude.is_empty() {
+                    String::new()
+                } else {
+                    format!(" Не повторюй: {}.", exclude.join(", "))
+                };
+                let prompt = format!(
+                    "Ти клавіатура SwiftKey. Написано: «{phrase}».\n\
+                     Назви рівно {needed} наступних слова {lang_name}.{exclude_note}\n\
+                     Виведи ТІЛЬКИ {needed} слів через кому без пояснень."
+                );
+                let mut gen_cfg = json!({
+                    "temperature": 0.3,
+                    "maxOutputTokens": 100
+                });
+                // gemini-2.5-pro не дозволяє thinkingBudget: 0 (вимагає >= 128)
+                if model.contains("2.5") && !model.contains("pro") {
+                    gen_cfg["thinkingConfig"] = json!({"thinkingBudget": 0});
+                }
+                let payload = json!({
+                    "contents": [{"parts": [{"text": prompt}]}],
+                    "generationConfig": gen_cfg
+                });
+                let url = format!(
+                    "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+                );
+                let mut fetched = Vec::new();
+                if let Ok(resp) = client
+                    .agent
+                    .post(&url)
+                    .set("x-goog-api-key", api_key.trim())
+                    .send_json(payload)
+                {
+                    if resp.status() == 200 {
+                        if let Ok(val) = resp.into_json::<Value>() {
+                            if let Some(parts) = val
+                                .get("candidates")
+                                .and_then(Value::as_array)
+                                .and_then(|c| c.first())
+                                .and_then(|c| c.get("content"))
+                                .and_then(|c| c.get("parts"))
+                                .and_then(Value::as_array)
+                            {
+                                let raw = parts
+                                    .iter()
+                                    .filter_map(|p| p.get("text").and_then(Value::as_str))
+                                    .collect::<Vec<_>>()
+                                    .join(" ");
+                                for tok in raw.split([',', ';', '\n']) {
+                                    let w = clean_ai_token(tok);
+                                    if !w.is_empty() && !w.contains(' ') {
+                                        fetched.push(w);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !fetched.is_empty() {
+                    if let Ok(mut c) = client.cache.lock() {
+                        if c.len() > 200 {
+                            c.clear();
+                        }
+                        c.insert(cache_key, fetched.clone());
+                    }
+                }
+                fetched
+            };
+
+            if ai_words.is_empty() || req_counter.load(Ordering::Acquire) != req_id {
+                return;
+            }
+            let mut merged = existing_local;
+            let mut seen: HashSet<String> = merged
+                .iter()
+                .filter_map(|w| w.split_whitespace().next().map(str::to_lowercase))
+                .collect();
+            let mut added = HashSet::new();
+            for w in ai_words {
+                if !seen.insert(w.clone()) {
+                    continue;
+                }
+                let wf = if caps { cap_first(&w) } else { w };
+                added.insert(wf.to_lowercase());
+                merged.push(wf);
+                if merged.len() >= num_suggestions {
+                    break;
+                }
+            }
+            if req_counter.load(Ordering::Acquire) == req_id {
+                on_done(merged, added);
+            }
+        });
+    }
+
+    pub fn clear_cache(&self) {
+        if let Ok(mut c) = self.cache.lock() {
+            c.clear();
+        }
+    }
+}
