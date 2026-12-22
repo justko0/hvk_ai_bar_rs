@@ -1,6 +1,6 @@
 use super::{AppShared,InputEvent,SHARED,wide,set_status};
 use crate::config::{self,Config};
-use windows_sys::Win32::{Foundation::*,UI::WindowsAndMessaging::*,System::LibraryLoader::GetModuleHandleW,Graphics::Gdi::{GetStockObject,DEFAULT_GUI_FONT}};
+use windows_sys::Win32::{Foundation::*,UI::WindowsAndMessaging::*,System::LibraryLoader::GetModuleHandleW};
 use std::{ptr,sync::{Arc,atomic::Ordering},thread};
 
 unsafe fn field(h:HWND,id:i32)->String{
@@ -8,7 +8,7 @@ unsafe fn field(h:HWND,id:i32)->String{
     let n=GetWindowTextW(GetDlgItem(h,id),b.as_mut_ptr(),b.len() as i32);
     String::from_utf16_lossy(&b[..n as usize]).trim().into()
 }
-unsafe fn checked(h:HWND,id:i32)->bool{SendMessageW(GetDlgItem(h,id),0xf0,0,0)==1}
+unsafe fn checked(h:HWND,id:i32)->bool{GetWindowLongPtrW(GetDlgItem(h,id),GWLP_USERDATA)==1}
 unsafe fn note(h:HWND,s:&str){MessageBoxW(h,wide(s).as_ptr(),wide("HVK AI Bar").as_ptr(),MB_OK);}
 fn model(s:&str)->bool{!s.is_empty() && s.len()<100 && s.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-".contains(&b))}
 unsafe fn values(h:HWND,mut c:Config)->Result<Config,&'static str>{
@@ -46,11 +46,57 @@ fn test(name:&str,key:&str,model:&str)->String{
     };
     format!("{name} — {result}")
 }
+
 unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
-    if msg==WM_DESTROY{PostQuitMessage(0);return 0}
+    match msg{
+        WM_PAINT=>{paint(h);return 0}
+        WM_ERASEBKGND=>return 1,
+        WM_DRAWITEM=>{if l!=0{draw(h,l);}return 1}
+        WM_CTLCOLOREDIT=>{
+            SetTextColor(w as isize,super::TEXT_COLOR);
+            SetBkColor(w as isize,0x191919);
+            return BRUSH.get()
+        }
+        WM_TIMER=>{hover(h);return 0}
+        WM_LBUTTONDOWN if ((l>>16)&65535)<px(80) as isize=>{
+            SendMessageW(h,WM_NCLBUTTONDOWN,2,0);return 0
+        }
+        WM_DESTROY=>{
+            KillTimer(h,1);PostQuitMessage(0);return 0
+        }
+        WM_NCDESTROY=>{
+            for obj in [EDIT_FONT.replace(0),BRUSH.replace(0)]{
+                if obj!=0{DeleteObject(obj);}
+            }
+        }
+        WM_COMMAND if w>>16==0x300=>{
+            DIRTY.set(true);refresh(h);return 0
+        }
+        WM_COMMAND if matches!(w>>16,0x100|0x200)=>{
+            InvalidateRect(h,ptr::null(),0);return 0
+        }
+        _=>{}
+    }
     if msg==WM_COMMAND && w>>16==0 {
         let id=w&65535;
-        if id==42{DestroyWindow(h);return 0}
+        if (200..207).contains(&id){switch(h,id-200);return 0}
+        if (31..=34).contains(&id){
+            let b=GetDlgItem(h,id as i32);
+            SetWindowLongPtrW(b,GWLP_USERDATA,(!checked(h,id as i32))as isize);
+            DIRTY.set(true);refresh(h);return 0
+        }
+        if matches!(id,53|55|60..=64){
+            let field_id=if id<60{15}else{20};
+            SetWindowTextW(GetDlgItem(h,field_id),wide(&field(h,id as i32)).as_ptr());
+            DIRTY.set(true);refresh(h);return 0
+        }
+        if matches!(id,2|42|43){DestroyWindow(h);return 0}
+        if id>=1000{
+            if PAUSED.get() && !matches!(id,1103|1102){note(h,"Спершу вимкни інкогніто в розділі «Приватність».");return 0}
+            if DIRTY.get() && MessageBoxW(h,wide("Закрити налаштування без збереження й виконати дію?").as_ptr(),wide("Незбережені зміни").as_ptr(),MB_YESNO|MB_DEFBUTTON2)!=IDYES{return 0}
+            TASK.set(id as u32);
+            DestroyWindow(h);return 0
+        }
         if id==40||id==41{
             let Some(sh)=SHARED.get() else{return 0};
             let old=sh.cfg.lock().unwrap_or_else(|e|e.into_inner()).clone();
@@ -75,63 +121,138 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
     }
     DefWindowProcW(h,msg,w,l)
 }
-unsafe fn build_window(c:Config)->HWND{
-        let inst=GetModuleHandleW(ptr::null());
-        let class=wide("HvkOptionsV2");
-        let mut wc:WNDCLASSW=std::mem::zeroed();
-        wc.lpfnWndProc=Some(proc);wc.hInstance=inst;wc.lpszClassName=class.as_ptr();
-        wc.hCursor=LoadCursorW(0,IDC_ARROW);wc.hbrBackground=16;
-        RegisterClassW(&wc);
-        let h=CreateWindowExW(WS_EX_TOPMOST,class.as_ptr(),wide("HVK AI Bar   •   Налаштування").as_ptr(),WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,CW_USEDEFAULT,CW_USEDEFAULT,620,582,0,0,inst,ptr::null());
-        if h!=0{
-            let add=|cls:&str,label:&str,id:i32,x,y,width,style:u32|{
-                let ctrl=CreateWindowExW(0,wide(cls).as_ptr(),wide(label).as_ptr(),WS_VISIBLE|WS_CHILD|style,x,y,width,24,h,id as isize,inst,ptr::null());
-                SendMessageW(ctrl,WM_SETFONT,GetStockObject(DEFAULT_GUI_FONT) as usize,1);ctrl
-            };
-            for (i,(label,v)) in [
-                ("Ключ Gemini",c.gemini_api_key),("Модель Gemini",c.gemini_model),
-                ("Ключ Groq",c.groq_api_key),("Модель Groq",c.groq_model),
-                ("Кількість підказок • 3 або 5",c.num_suggestions.to_string()),
-                ("Висота панелі • 28–72",c.bar_height.to_string()),
-                ("Початок підказок • 1–4 літери",c.min_prefix.to_string()),
-                ("Поріг для Gemini • 0–100 %",c.threshold.to_string()),
-                ("Непрозорість • 100–255",c.opacity.to_string()),
-                ("Акцент • RRGGBB",format!("{:06X}",c.accent)),
-                ("Винятки • app.exe;other.exe",c.exclude),
-                ("Мікрофон • 0 автоматично, 1–128",c.mic.to_string())
-            ].into_iter().enumerate(){
-                let y=14+i as i32*31;
-                add("STATIC",label,0,16,y+3,245,0);
-                let edit=add("EDIT",&v,11+i as i32,265,y,318,WS_BORDER|WS_TABSTOP|128|if i==0||i==2{32}else{0});
-                SendMessageW(edit,0xc5,2048,0);
-            }
-            for (i,(label,b)) in [("Підказувати виправлення",c.corrections),("Голос офлайн • whisper.cpp",c.offline),("Розумна пунктуація",c.smart_punct),("Персональне навчання",c.learn_enabled)].into_iter().enumerate(){
-                let ctrl=add("BUTTON",label,31+i as i32,16+(i%2) as i32*292,391+(i/2) as i32*28,278,WS_TABSTOP|3);
-                SendMessageW(ctrl,0xf1,b as usize,0);
-            }
-            add("STATIC","Перевірка API звертається до Google та Groq без тексту й аудіо.",0,16,453,570,0);
-            add("BUTTON","Перевірити API",41,16,492,162,WS_TABSTOP);
-            add("BUTTON","Скасувати",42,300,492,125,WS_TABSTOP);
-            add("BUTTON","Зберегти",40,436,492,145,WS_TABSTOP);
-        }
-        h
+
+use super::{MENU_PROFILE,MENU_STATS,MENU_DOWNLOAD,MENU_RESET_MEM,MENU_AUTOSTART,MENU_OPEN_CFG,MENU_RELOAD,FOLDER,CHAT,EXPORT,IMPORT,GEMINI};
+#[path="skin.rs"] mod skin;
+use skin::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+
+fn tab(id:i32)->Option<usize>{
+    match id{
+        15|17|31|33|34|53|55=>Some(0),
+        16|19|20|60..=64=>Some(1),
+        1001|1011..=1013|1099=>Some(2),
+        11|12|18|1015|41=>Some(3),
+        13|14|22|32=>Some(4),
+        21|1103|1004|1017=>Some(5),
+        1002|1005|1006|1014|1102|1104=>Some(6),
+        _=>None
+    }
 }
+unsafe fn switch(h:HWND,page:usize){
+    PAGE.set(page);
+    let mut ctrl=GetWindow(h,GW_CHILD);
+    while ctrl!=0{
+        let id=GetDlgCtrlID(ctrl);
+        if let Some(t)=tab(id){
+            ShowWindow(ctrl,if t==page && id!=15 {SW_SHOWNA}else{SW_HIDE});
+        }
+        ctrl=GetWindow(ctrl,GW_HWNDNEXT);
+    }
+    refresh(h);
+}
+unsafe fn build_window(c:Config)->HWND{
+    PAGE.set(0);TASK.set(0);DIRTY.set(false);HOVER.set(0);
+    let inst=GetModuleHandleW(ptr::null());
+    let class=wide("HvkOptionsV3");
+    let mut wc:WNDCLASSW=std::mem::zeroed();
+    wc.lpfnWndProc=Some(proc);wc.hInstance=inst;wc.lpszClassName=class.as_ptr();
+    wc.hCursor=LoadCursorW(0,IDC_ARROW);
+    RegisterClassW(&wc);
+    let mut pt=POINT{x:0,y:0};GetCursorPos(&mut pt);
+    let monitor=MonitorFromPoint(pt,MONITOR_DEFAULTTONEAREST);
+    let mut info:MONITORINFO=std::mem::zeroed();
+    info.cbSize=std::mem::size_of::<MONITORINFO>() as u32;
+    GetMonitorInfoW(monitor,&mut info);
+    let work=info.rcWork;
+    let h=CreateWindowExW(WS_EX_TOPMOST|WS_EX_APPWINDOW,class.as_ptr(),wide("HVK AI Bar — Налаштування").as_ptr(),
+        WS_POPUP|WS_CLIPCHILDREN|WS_SYSMENU,pt.x,pt.y,1,1,0,0,inst,ptr::null());
+    if h==0{return 0}
+    let available=((work.right-work.left-20) as f32/W as f32).min((work.bottom-work.top-20) as f32/H as f32);
+    SCALE.set((GetDpiForWindow(h) as f32/96.0).min(available).max(0.65));
+    SetWindowPos(h,HWND_TOPMOST,work.left+(work.right-work.left-px(W))/2,work.top+(work.bottom-work.top-px(H))/2,px(W),px(H),SWP_NOACTIVATE);
+    let region=CreateRoundRectRgn(0,0,px(W)+1,px(H)+1,px(28),px(28));
+    if SetWindowRgn(h,region,0)==0{DeleteObject(region);}
+    EDIT_FONT.set(font(15,false,false));BRUSH.set(CreateSolidBrush(0x191919));
+    let add=|id:i32,text:&str,x:i32,y:i32,w:i32,height:i32|{
+        let edit=(11..=22).contains(&id);
+        let style=if edit{128|if matches!(id,11|13){32}else{0}}else{11};
+        let ctrl=CreateWindowExW(0,wide(if edit{"EDIT"}else{"BUTTON"}).as_ptr(),wide(text).as_ptr(),
+            WS_CHILD|WS_TABSTOP|style|if tab(id).is_none(){WS_VISIBLE}else{0},
+            px(x),px(y),px(w),px(height),h,id as isize,inst,ptr::null());
+        SendMessageW(ctrl,WM_SETFONT,EDIT_FONT.get() as usize,0);
+        if edit {SendMessageW(ctrl,0xc5,2048,0);}
+        ctrl
+    };
+    for (i,(_,name,_)) in NAV.iter().enumerate(){add(200+i as i32,name,12,96+46*i as i32,180,42);}
+    add(MENU_PROFILE as i32,if c.profile=="work"{"Робочий  ⇄"}else{"Особистий  ⇄"},12,472,180,42);
+    add(43,"Закрити",730,18,32,32);
+    let data=[c.gemini_api_key,c.gemini_model,c.groq_api_key,c.groq_model,
+        c.num_suggestions.to_string(),c.bar_height.to_string(),c.min_prefix.to_string(),
+        c.threshold.to_string(),c.opacity.to_string(),format!("{:06X}",c.accent),c.exclude,c.mic.to_string()];
+    for page in 0..NAV.len(){
+        for &(id,row,_) in fields(page){
+            let (x,w)=if matches!(id,11..=14|21){(410,322)}else{(664,70)};
+            add(id,&data[(id-11)as usize],x,y(row)+15,w,22);
+        }
+    }
+    for (id,row,label,on) in [
+        (31,2,"Підказувати виправлення",c.corrections),
+        (33,3,"Розумна пунктуація",c.smart_punct),
+        (34,4,"Навчатися під час набору",c.learn_enabled),
+        (32,0,"Розпізнавати офлайн  ·  whisper.cpp",c.offline)
+    ]{
+        let control=add(id,label,LEFT,y(row),WIDTH,51);
+        SetWindowLongPtrW(control,GWLP_USERDATA,on as isize);
+    }
+    add(53,"3",636,y(0)+8,50,35);add(55,"5",692,y(0)+8,50,35);
+    for (i,color) in COLORS.iter().enumerate(){add(60+i as i32,&format!("{color:06X}"),455+i as i32*37,y(4)+9,32,32);}
+    for (id,row,label) in [
+        (MENU_DOWNLOAD,0,"Оновити український та англійський словники"),
+        (CHAT,1,"Навчити з діалогу"),(EXPORT,2,"Експортувати пам’ять"),(IMPORT,3,"Імпортувати пам’ять"),
+        (1099,4,"Відновити приховані слова"),
+        (GEMINI,3,if c.gemini_enabled{"Вимкнути Gemini"}else{"Увімкнути Gemini"}),
+        (41,4,"Перевірити ключі Gemini та Groq"),
+        (1103,0,if PAUSED.get(){"Вимкнути інкогніто"}else{"Увімкнути інкогніто"}),
+        (MENU_STATS,2,"Статистика прогнозів"),(MENU_RESET_MEM,4,"Скинути пам’ять профілю…"),
+        (MENU_AUTOSTART,0,if config::is_autostart_enabled(){"Вимкнути автозапуск"}else{"Увімкнути автозапуск"}),
+        (FOLDER,1,"Відкрити папку даних"),(MENU_OPEN_CFG,2,"Редагувати config.ini"),
+        (MENU_RELOAD,3,"Перечитати параметри та словники"),(1102,4,"Діагностика"),
+    ]{add(id as i32,label,LEFT,y(row),if id==1102{250}else{WIDTH},51);}
+    add(1104,"Збірки на GitHub",LEFT+260,y(4),WIDTH-260,51);
+    add(42,"Скасувати",504,473,113,39);add(40,"Зберегти",628,473,128,39);
+    switch(h,if PAUSED.get(){5}else{0});
+    DIRTY.set(false);
+    SetTimer(h,1,60,None);
+    h
+}
+
 pub fn open(sh:Arc<AppShared>){
     if sh.voice.is_recording()||sh.dl_busy.load(Ordering::Acquire){set_status(&sh,Some("Заверш поточну операцію".into()),3);return}
     if sh.editing.swap(true,Ordering::AcqRel){return}
-    if sh.suspended.swap(true,Ordering::AcqRel){sh.editing.store(false,Ordering::Release);return}
+    let paused=sh.suspended.swap(true,Ordering::AcqRel);
+    sh.ai_req_id.fetch_add(1,Ordering::AcqRel);
     let _=sh.tx.send(InputEvent::ResetHistory);
     thread::spawn(move||unsafe{
         let c=sh.cfg.lock().unwrap_or_else(|e|e.into_inner()).clone();
+        PAUSED.set(paused);
         let h=build_window(c);
         if h!=0{
             ShowWindow(h,SW_SHOW);
+            SetForegroundWindow(h);
+            SetFocus(GetDlgItem(h,200+PAGE.get() as i32));
             let mut m:MSG=std::mem::zeroed();
-            while GetMessageW(&mut m,0,0,0)>0{if IsDialogMessageW(h,&m)==0{TranslateMessage(&m);DispatchMessageW(&m);}}
+            while GetMessageW(&mut m,0,0,0)>0{
+                if m.message==WM_KEYDOWN && m.wParam==27{DestroyWindow(h);continue}
+                if IsDialogMessageW(h,&m)==0{TranslateMessage(&m);DispatchMessageW(&m);}
+            }
         }
         sh.mods_down.store(0,Ordering::Release);
+        sh.suspended.store(paused,Ordering::Release);
         sh.editing.store(false,Ordering::Release);
-        sh.suspended.store(false,Ordering::Release);
+        if TASK.get()!=0{PostMessageW(sh.bar_hwnd.load(Ordering::Acquire),super::WM_PANEL_COMMAND,TASK.get() as usize,0);}
     });
 }
 #[test] fn model_names(){assert!(model("gemini-3.5-flash-lite"));assert!(!model("../bad?x"));}
@@ -143,6 +264,23 @@ fn native_dialog_roundtrip(){
         assert_ne!(h,0);
         for id in (11..=22).chain(31..=34).chain(40..=42){assert_ne!(GetDlgItem(h,id),0,"field {id}");}
         for id in [11,13]{assert_ne!(GetWindowLongW(GetDlgItem(h,id),GWL_STYLE)&32,0);}
+        for id in [1001,1002,1004,1005,1006,1011,1012,1013,1014,1015,1016,1017,1099,1102,1103,1104]{
+            assert_ne!(GetDlgItem(h,id),0,"command {id}");
+        }
+        for page in 0..7{
+            SendMessageW(h,WM_COMMAND,200+page,0);
+            assert_eq!(PAGE.get(),page);
+            for id in 11..=22{
+                assert_eq!(GetWindowLongW(GetDlgItem(h,id),GWL_STYLE) as u32 & WS_VISIBLE!=0,tab(id)==Some(page)&&id!=15);
+            }
+        }
+        switch(h,0);
+        SendMessageW(h,WM_COMMAND,55,0);
+        assert_eq!(field(h,15),"5");
+        SendMessageW(h,WM_COMMAND,53,0);
+        SendMessageW(h,WM_COMMAND,31,0);
+        assert!(!checked(h,31));
+        SendMessageW(h,WM_COMMAND,31,0);
         let c=values(h,Config::default()).unwrap();
         assert_eq!(c.min_prefix,2);
         assert!(c.learn_enabled && c.corrections && !c.offline);

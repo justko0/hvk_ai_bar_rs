@@ -1,6 +1,6 @@
 #[path="settings.rs"] mod settings;
 #[path="focus.rs"] mod focus;
-use windows_sys::Win32::UI::WindowsAndMessaging::{MF_POPUP,WS_EX_LAYERED,SetLayeredWindowAttributes,LWA_ALPHA};
+use windows_sys::Win32::UI::WindowsAndMessaging::{WS_EX_LAYERED,SetLayeredWindowAttributes,LWA_ALPHA};
 #[path = "privacy.rs"]
 mod privacy;
 use std::collections::HashSet;
@@ -35,9 +35,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow, TrackPopupMenu,
     TranslateMessage, UnhookWindowsHookEx, CS_HREDRAW, CS_VREDRAW, HHOOK, HWND_TOPMOST, IDC_ARROW,
-    IDC_HAND, IDYES, KBDLLHOOKSTRUCT, MB_ICONQUESTION, MB_YESNO, MF_CHECKED, 
-    MF_STRING, MF_UNCHECKED, MSG, MSLLHOOKSTRUCT, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
-    SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_TOPALIGN, WH_KEYBOARD_LL,
+    IDC_HAND, IDYES, KBDLLHOOKSTRUCT, MB_ICONQUESTION, MB_YESNO, 
+    MF_STRING, MSG, MSLLHOOKSTRUCT, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
+    SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, WH_KEYBOARD_LL,
     WH_MOUSE_LL, WM_APP, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
     WM_MOUSEMOVE, WM_NULL, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
     WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -95,7 +95,7 @@ const MOD_SHORTCUT_MASK: u8 = MOD_LCTRL | MOD_RCTRL | MOD_LALT | MOD_LWIN | MOD_
 
 const MENU_DOWNLOAD: u32 = 1001;
 const MENU_AUTOSTART: u32 = 1002;
-const MENU_SMART_PUNCT: u32 = 1003;
+const WM_PANEL_COMMAND:u32=WM_APP+8;
 const MENU_RESET_MEM: u32 = 1004;
 const MENU_OPEN_CFG: u32 = 1005;
 const MENU_RELOAD: u32 = 1006;
@@ -255,7 +255,7 @@ enum InputEvent {
     ShowStats(Sender<String>),
     Apply(Config),
     ToggleLearn,
-    SetSmartPunct(bool),
+
     ToggleGemini,
     SwapPredictor(Box<SwiftPredictor>, Config),
     ResetMemory(Sender<Result<(), String>>),
@@ -743,11 +743,6 @@ impl WorkerState {
                     let msg = if self.cfg.gemini_enabled { "Gemini увімкнено" } else { "Gemini вимкнено" };
                     set_status(&self.shared, Some(msg.into()), 3);
                 }
-            }
-            InputEvent::SetSmartPunct(v) => {
-                self.cfg.smart_punct = v;
-                self.shared.smart_punct.store(v, Ordering::Release);
-                self.sync_auto_space();
             }
             InputEvent::SwapPredictor(new_pred, new_cfg) => {
                 self.pred = Some(*new_pred);
@@ -1288,7 +1283,7 @@ unsafe fn paint_bar(hwnd: HWND, sh: &Arc<AppShared>, local: &mut LocalUi) {
         &layout.settings,
         if local.hover == Hit::Settings { local.gdi.br_hover } else { local.gdi.br_btn },
     );
-    draw_centered_text(mem_dc, &layout.settings, "⚙", MUTED_TEXT);
+    draw_centered_text(mem_dc, &layout.settings, "⚙", if local.hover==Hit::Settings {accent}else{MUTED_TEXT});
 
     FillRect(
         mem_dc,
@@ -1355,70 +1350,13 @@ fn spawn_download_and_reload(sh: Arc<AppShared>) {
     });
 }
 
-unsafe fn make_menu(cfg:&Config,autostart:bool,smart_punct:bool,paused:bool)->isize{
-    let menu=CreatePopupMenu();
-    if menu==0{return 0}
-    let enabled=cfg.gemini_enabled;
-    let group=|name:&str,items:&[(u32,&str,bool)]|{
-        let h=if name.is_empty(){menu}else{
-            let h=CreatePopupMenu();
-            AppendMenuW(menu,MF_POPUP,h as usize,wide(name).as_ptr());h
-        };
-        for &(id,label,on) in items{
-            AppendMenuW(h,MF_STRING|if on{MF_CHECKED}else{MF_UNCHECKED},id as usize,wide(label).as_ptr());
-        }
-    };
-    group("",&[(1100,"Налаштування…",false)]);
-    group("Передбачення",&[(1100,"Кількість і виправлення…",false),(MENU_SMART_PUNCT,"Розумна пунктуація",smart_punct)]);
-    group("Словники",&[(MENU_DOWNLOAD,"Оновити UA та EN",false),(EXPORT,"Експорт профілю",false),(IMPORT,"Імпорт профілю",false),(1099,"Відновити приховані слова",false)]);
-    group("Навчання",&[(1101,"Персональне навчання",cfg.learn_enabled),(CHAT,"Навчити з dialog.txt",false),(MENU_RESET_MEM,"Скинути пам’ять профілю…",false)]);
-    group("Штучний інтелект",&[(GEMINI,"Gemini за низької впевненості",enabled),(1100,"Ключі, моделі й перевірка API…",false)]);
-    group("Голос",&[(1100,if cfg.offline{"whisper.cpp • налаштування…"}else{"Groq • налаштування…"},false)]);
-    group("",&[(MENU_PROFILE,if cfg.profile=="work"{"Робочий → Особистий"}else{"Особистий → Робочий"},false),(1100,"Оформлення…",false)]);
-    group("Приватність",&[(1103,"Інкогніто",paused),(1100,"Винятки програм…",false)]);
-    group("",&[(MENU_STATS,"Статистика прогнозів",false)]);
-    group("Система",&[(MENU_AUTOSTART,"Автозапуск",autostart),(FOLDER,"Папка даних",false),(MENU_OPEN_CFG,"Відкрити config.ini",false),(MENU_RELOAD,"Перечитати конфіг і словники",false),(1102,"Діагностика",false),(1104,"Збірки на GitHub",false)]);
-
-    menu
-}
-
-unsafe fn show_settings_menu(hwnd: HWND, sh: &Arc<AppShared>) {
-    if sh.editing.load(Ordering::Acquire){return}
+unsafe fn run_menu_command(hwnd:HWND,sh:&Arc<AppShared>,cmd:u32){
     let cfg=sh.cfg.lock().unwrap_or_else(|e|e.into_inner()).clone();
     let enabled=cfg.gemini_enabled;
     let autostart=config::is_autostart_enabled();
-    let smart_punct=cfg.smart_punct;
-    let menu=make_menu(&cfg,autostart,smart_punct,sh.suspended.load(Ordering::Acquire));
-    if menu==0{return}
-    let mut pt = POINT { x: 0, y: 0 };
-    GetCursorPos(&mut pt);
-    let bar = load_rect(&sh.bar_rect);
-    let anchor_x = if bar.right > bar.left { bar.right - 4 } else { pt.x };
-    let anchor_y = if bar.top > 20 { bar.top } else { pt.y };
-    let flags = if bar.top > 200 {
-        TPM_RIGHTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY
-    } else {
-        TPM_RIGHTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY
-    };
-    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-    SetForegroundWindow(hwnd);
-    let cmd = TrackPopupMenu(
-        menu,
-        flags,
-        anchor_x,
-        anchor_y,
-        0,
-        hwnd,
-        ptr::null(),
-    ) as u32;
-    PostMessageW(hwnd, WM_NULL, 0, 0);
-    DestroyMenu(menu);
-
     if sh.suspended.load(Ordering::Acquire)&&cmd!=1103&&cmd!=1102{set_status(sh,Some("Спершу вимкни інкогніто".into()),3);return}
     if sh.dl_busy.load(Ordering::Acquire)&&cmd!=1102&&cmd!=1103{set_status(sh,Some("Триває оновлення".into()),3);return}
     match cmd {
-        1100=>settings::open(Arc::clone(sh)),
-        1101=>{let _=sh.tx.send(InputEvent::ToggleLearn);}
         1102=>{
             let status=sh.ai.status.lock().map(|s|s.clone()).unwrap_or_default();
             let db=config::resolve_db_path_for_profile(&cfg.ua_dict_path,&cfg.en_dict_path,&cfg.profile);
@@ -1467,14 +1405,6 @@ unsafe fn show_settings_menu(hwnd: HWND, sh: &Arc<AppShared>) {
         }
         MENU_DOWNLOAD => spawn_download_and_reload(Arc::clone(sh)),
         MENU_AUTOSTART => config::set_autostart(!autostart),
-        MENU_SMART_PUNCT => {
-            let next = !smart_punct;
-            if let Ok(mut c) = sh.cfg.lock() {
-                c.smart_punct = next;
-                let _ = config::save_config(&c);
-            }
-            let _ = sh.tx.send(InputEvent::SetSmartPunct(next));
-        }
         MENU_OPEN_CFG => {
             let _ = Command::new("notepad.exe")
                 .arg(config::config_path())
@@ -1610,6 +1540,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     match msg {
         WM_MOUSEACTIVATE => MA_NOACTIVATE,
         WM_ERASEBKGND => 1,
+        WM_PANEL_COMMAND => {run_menu_command(hwnd,sh,wparam as u32);0}
         WM_APP_UPDATE => {
             InvalidateRect(hwnd, ptr::null(), 0);
             0
@@ -1788,7 +1719,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     if sh.suspended.load(Ordering::Acquire){return 0}
                     let _ = sh.tx.send(InputEvent::ToggleLearn);
                 }
-                Hit::Settings => show_settings_menu(hwnd, sh),
+                Hit::Settings => settings::open(Arc::clone(sh)),
                 Hit::Close => {
                     DestroyWindow(hwnd);
                 }
@@ -1999,21 +1930,6 @@ pub fn run(cfg: Config, pred: SwiftPredictor) -> Result<(), String> {
 
 #[test]
 fn menu_commands_and_dpi(){
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetMenuItemCount,GetMenuItemID,GetSubMenu};
-    unsafe{
-        let menu=make_menu(&Config::default(),false,true,false);
-        assert_ne!(menu,0);
-        let mut ids=HashSet::new();
-        for i in 0..GetMenuItemCount(menu){
-            let sub=GetSubMenu(menu,i);
-            if sub==0 {ids.insert(GetMenuItemID(menu,i));}
-            else {for j in 0..GetMenuItemCount(sub){ids.insert(GetMenuItemID(sub,j));}}
-        }
-        DestroyMenu(menu);
-        for id in [MENU_PROFILE,MENU_STATS,MENU_RESET_MEM,MENU_OPEN_CFG,MENU_RELOAD,MENU_SMART_PUNCT,MENU_AUTOSTART,MENU_DOWNLOAD,CHAT,IMPORT,EXPORT,FOLDER,GEMINI,1099,1100,1101,1102,1103,1104]{
-            assert!(ids.contains(&id),"missing {id}");
-        }
-    }
     for scale in [1.0,1.25,1.5,2.0]{
         for count in [3,5]{
             let l=compute_layout(960,72,count,scale);
