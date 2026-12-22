@@ -117,6 +117,7 @@ fn transfer_memory(db: &std::path::Path, dir: &std::path::Path, action: u32)
     type Memory = (Vec<(String, i64)>, Vec<(String, String, i64)>);
     let mut conn = rusqlite::Connection::open(db)?;
     predictor::init_schema(&conn)?;
+    predictor::recover(&mut conn,db)?;
     if action == EXPORT {
         let mut w = conn.prepare("SELECT word,freq FROM user_words")?;
         let mut n = conn.prepare("SELECT ctx,next,freq FROM ngrams")?;
@@ -170,7 +171,7 @@ fn transfer_memory(db: &std::path::Path, dir: &std::path::Path, action: u32)
                         *links.entry((ctx.clone(),word.clone())).or_default() += predictor::NG_USER_INC;
                         *links.entry((format!("@{ctx}"),word.clone())).or_default() += 1;
                     }
-                    if hist.len() == 3 { hist.remove(0); }
+                    if hist.len() == 5 { hist.remove(0); }
                     hist.push(word);
                 }
             }
@@ -193,7 +194,7 @@ fn transfer_memory(db: &std::path::Path, dir: &std::path::Path, action: u32)
     }
     for (ctx,w,f) in pairs {
         let context = ctx.trim_start_matches('@');
-        if !valid(&w) || !(1..=1_000_000_000).contains(&f) || context.split(' ').count()>3 ||
+        if !valid(&w) || !(1..=1_000_000_000).contains(&f) || context.split(' ').count()>5 ||
             !context.split(' ').all(|s| s == BOS || valid(s)) { return Err("Некоректна фраза".into()); }
         tx.execute("INSERT INTO ngrams(ctx,next,freq) VALUES (?1,?2,?3) ON CONFLICT(ctx,next) DO UPDATE SET freq=CASE WHEN ?4 THEN freq+excluded.freq ELSE MAX(freq,excluded.freq) END",params![ctx,w,f,chat])?;
     }
@@ -239,7 +240,6 @@ fn dialog_roundtrip() {
 
 enum InputEvent {
     Char(char),
-    SmartPunct(char),
     Backspace,
     Space,
     Enter,
@@ -296,6 +296,7 @@ struct AppShared {
     bar_rect: [AtomicI32; 4],
     hvk_rect: [AtomicI32; 4],
     visible: AtomicBool,
+    voice_page:AtomicU64,
     voice_target:AtomicIsize,
     editing:AtomicBool,
     suspended: AtomicBool,
@@ -470,6 +471,8 @@ fn set_status(shared: &Arc<AppShared>, msg: Option<String>, ttl_secs: u64) {
 }
 
 struct WorkerState {
+    page:u64,
+    times:std::collections::VecDeque<u64>,
     sample:Option<Vec<String>>,
     windows:std::collections::HashMap<(isize,String),Vec<String>>,
     active:Option<(isize,String)>,
@@ -505,7 +508,7 @@ impl WorkerState {
     fn append_ctx(&mut self, tok: &str) {
         if self.cfg.learn_enabled {
             if let Some(pred) = self.pred.as_mut() {
-                let start = self.context.len().saturating_sub(3);
+                let start = self.context.len().saturating_sub(5);
                 let hist = self.context[start..].to_vec();
                 pred.learn(tok, &hist);
             }
@@ -516,13 +519,19 @@ impl WorkerState {
         }
     }
 
-    fn trigger_next(&self, snapshot: Vec<String>, req_id: u64) {
+    fn timing(&mut self,start:Instant){
+        if self.times.len()>=512{self.times.pop_front();}
+        self.times.push_back(start.elapsed().as_micros() as u64);
+    }
+    fn trigger_next(&mut self, snapshot: Vec<String>, req_id: u64) {
         let caps = snapshot.last().map(String::as_str) == Some(BOS);
+        let started=Instant::now();
         let mut local = self
             .pred
             .as_ref()
             .map(|p| p.predict_next(&snapshot, self.cfg.num_suggestions))
             .unwrap_or_default();
+        self.timing(started);
         if caps {
             local = local.into_iter().map(|w| cap_first(&w)).collect();
         }
@@ -590,6 +599,7 @@ impl WorkerState {
         if n<self.cfg.min_prefix{publish_suggestions(&self.shared,vec![],HashSet::new());return}
         if let Some(p)=self.pred.as_mut(){p.corrections_enabled=self.cfg.corrections;}
         let cap_start = self.context.last().map(String::as_str) == Some(BOS);
+        let started=Instant::now();
         let matches = self
             .pred
             .as_mut()
@@ -602,6 +612,7 @@ impl WorkerState {
                 )
             })
             .unwrap_or_default();
+        self.timing(started);
         if self.cfg.learn_enabled && n==2{self.sample=Some(matches.clone());}
         if self.cfg.learn_enabled && !matches.is_empty() {
             let key = clean_token(&self.prefix);
@@ -663,17 +674,22 @@ impl WorkerState {
             }
             InputEvent::ShowStats(tx) => {
                 let stats=self.pred.as_ref().map(|p|p.model.stats()).unwrap_or_default();
-                let _ = tx.send(stats);
+                let mut t:Vec<_>=self.times.iter().copied().collect();t.sort_unstable();
+                let text=if t.is_empty(){stats}else{
+                    format!("{stats}\nЛокальний прогноз • {} вимірів\nМедіана {} мкс • p95 {} мкс",t.len(),t[t.len()/2],t[(t.len()*95-1)/100])
+                };
+                let _ = tx.send(text);
             }
             InputEvent::Shortcut | InputEvent::Nav => {
-                self.clear_prefix(false);
+                self.clear_prefix(true);
             }
             InputEvent::Window(h)=>{
                 if self.windows.len()>=12{self.windows.clear();}
                 if self.cfg.learn_enabled && !self.context.is_empty(){
-                    if let Some(old)=self.active.take(){self.windows.insert(old,self.context.clone());}
+                    if let Some(old)=self.active.take(){if !focus::browser(&old.1){self.windows.insert(old,self.context.clone());}}
                 }
                 self.clear_prefix(true);
+                self.page=0;
                 self.active=focus::app(h).map(|name|(h,name));
                 if let Some(key)=&self.active{
                     if let Some(ctx)=self.windows.remove(key){self.context=ctx;}
@@ -779,9 +795,21 @@ impl WorkerState {
                     return true;
                 }
                 self.sample=None;
+                if self.active.as_ref().is_none_or(|(h,_)|*h!=focus::current()){self.clear_prefix(true);return true}
                 let typed = std::mem::take(&mut self.prefix);
+                let inserted=if !typed.is_empty() && chosen.starts_with(&typed){
+                    paste_text_instantly(&format!("{} ",&chosen[typed.len()..]),0)
+                }else{
+                    paste_text_instantly(&format!("{chosen} "),typed.chars().count())
+                };
+                if !inserted{
+                    self.clear_prefix(true);
+                    set_status(&self.shared,Some("Вставлення неповне. Перевір текст".into()),4);
+                    return true
+                }
                 if self.cfg.learn_enabled && !typed.is_empty() {
                     if let Some(pred) = self.pred.as_mut() {
+                        pred.model.correction(&typed,&chosen);
                         if let Ok(ui)=self.shared.ui.lock(){
                             let center=ui.slots.len()/2;
                             let prev=self.context.last().map(String::as_str).unwrap_or("");
@@ -809,13 +837,6 @@ impl WorkerState {
                 self.auto_space = self.cfg.smart_punct;
                 self.sync_auto_space();
 
-                if !typed.is_empty() && chosen.starts_with(&typed) {
-                    let rest = &chosen[typed.len()..];
-                    paste_text_instantly(&format!("{rest} "), 0);
-                } else {
-                    let bs = typed.chars().count();
-                    paste_text_instantly(&format!("{chosen} "), bs);
-                }
                 self.trigger_next(snapshot, req_id);
             }
             InputEvent::Backspace => {
@@ -853,15 +874,6 @@ impl WorkerState {
                 self.sync_auto_space();
                 let w = self.prefix.clone();
                 self.commit_word(&w, "sentence");
-            }
-            InputEvent::SmartPunct(ch) => {
-                self.after_space = false;
-                self.auto_space = false;
-                self.sync_auto_space();
-                // Видаляємо попередній пробіл від підказки й вставляємо «знак + пробіл»
-                paste_text_instantly(&format!("{ch} "), 1);
-                let w = self.prefix.clone();
-                self.commit_word(&w, if is_sent_end(ch) { "sentence" } else { "punct" });
             }
             InputEvent::Char(ch) => {
                 self.after_space = false;
@@ -920,9 +932,11 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
                     return CallNextHookEx(0, code, wparam, lparam);
                 }
 
+                let auto=sh.auto_space.swap(false,Ordering::AcqRel);
                 let mods = sh.mods_down.load(Ordering::Relaxed);
                 let shortcut = (mods & MOD_SHORTCUT_MASK) != 0 && (mods & MOD_ALTGR) == 0;
                 if shortcut {
+                    sh.voice_target.store(0,Ordering::Release);
                     let _ = sh.tx.send(InputEvent::Shortcut);
                     return CallNextHookEx(0, code, wparam, lparam);
                 }
@@ -939,6 +953,7 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
                     }
                     VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END | VK_PRIOR
                     | VK_NEXT | VK_ESCAPE | VK_TAB | VK_DELETE => {
+                        sh.voice_target.store(0,Ordering::Release);
                         let _ = sh.tx.send(InputEvent::Nav);
                     }
                     _ => {
@@ -950,12 +965,14 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
                             extract_char_from_vk(kb.vkCode, kb.scanCode, altgr)
                         };
                         if let Some(ch) = ch_opt {
-                            if sh.auto_space.load(Ordering::Acquire)
+                            if auto && focus::current()==sh.last_fg_hwnd.load(Ordering::Acquire)
                                 && sh.smart_punct.load(Ordering::Acquire)
                                 && (is_sent_end(ch) || is_mid_punct(ch))
                             {
-                                let _ = sh.tx.send(InputEvent::SmartPunct(ch));
-                                return 1;
+                                if paste_text_instantly(&format!("{ch} "),1){
+                                    let _=sh.tx.send(InputEvent::Char(ch));
+                                    return 1;
+                                }
                             }
                             let _ = sh.tx.send(InputEvent::Char(ch));
                         }
@@ -977,6 +994,7 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
                 let in_hvk = hvk.width() > 0 && hvk.contains(ms.pt.x, ms.pt.y);
                 let in_bar = sh.visible.load(Ordering::Acquire) && bar.contains(ms.pt.x, ms.pt.y);
                 if !in_hvk && !in_bar {
+                    sh.auto_space.store(false,Ordering::Release);
                     sh.voice_target.store(0,Ordering::Release);
                     let _ = sh.tx.send(InputEvent::ResetHistory);
                 }
@@ -1387,7 +1405,9 @@ unsafe fn show_settings_menu(hwnd: HWND, sh: &Arc<AppShared>) {
         1101=>{let _=sh.tx.send(InputEvent::ToggleLearn);}
         1102=>{
             let status=sh.ai.status.lock().map(|s|s.clone()).unwrap_or_default();
-            let msg=format!("Gemini: {status}\nПрофіль: {}\nДані: {}",cfg.profile,config::base_dir().display());
+            let db=config::resolve_db_path_for_profile(&cfg.ua_dict_path,&cfg.en_dict_path,&cfg.profile);
+            let health=if db.with_extension("write-error.log").exists()||db.with_extension("pending.db").exists(){"Перевір запис SQLite"}else{"Немає сигналів помилки"};
+            let msg=format!("SQLite: {health}\nGemini: {status}\nПрофіль: {}\nДані: {}",cfg.profile,config::base_dir().display());
             MessageBoxW(hwnd,wide(&msg).as_ptr(),wide("Діагностика").as_ptr(),0);
         }
         1103=>{
@@ -1711,13 +1731,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         let lang = sh.ui.lock().map(|u| u.lang).unwrap_or(Lang::Uk);
                         let sh_cb = Arc::clone(sh);
                         let target=sh.voice_target.load(Ordering::Acquire);
-                        sh.voice.stop_and_transcribe(offline,api_key, model, lang, move |res| {
+                        let page=sh.voice_page.load(Ordering::Acquire);
+                        let check=Arc::clone(sh);
+                        let excluded=exclude.clone();
+                        let valid=move||target!=0 && (page==0||focus::page(target)==page) && check.voice_target.load(Ordering::Acquire)==target
+                            && !check.suspended.load(Ordering::Acquire) && focus::allowed(target,&excluded)
+                            && privacy::Guard::new().allowed() && focus::current()==target;
+                        sh.voice.stop_and_transcribe(offline,api_key,model,lang,valid,move |res| {
                             match res {
                                 Ok(text) => {
-                                    if target==0 || target!=sh_cb.voice_target.load(Ordering::Acquire)||sh_cb.suspended.load(Ordering::Acquire)||!focus::allowed(target,&exclude)||!privacy::Guard::new().allowed()||target!=focus::current(){
+                                    if target==0 || (page!=0&&focus::page(target)!=page) || target!=sh_cb.voice_target.load(Ordering::Acquire)||sh_cb.suspended.load(Ordering::Acquire)||!focus::allowed(target,&exclude)||!privacy::Guard::new().allowed()||target!=focus::current(){
                                         set_status(&sh_cb,Some("Вставлення скасовано — змінився фокус".into()),4);return
                                     }
-                                    paste_text_instantly(&format!("{text} "), 0);
+                                    if !paste_text_instantly(&format!("{text} "),0){set_status(&sh_cb,Some("Windows не підтвердила вставлення".into()),4);return}
                                     set_status(&sh_cb, None, 0);
                                 }
                                 Err(err) => {
@@ -1728,6 +1754,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     } else {
                         let target=focus::current();
                         if !focus::allowed(target,&exclude){set_status(sh,Some("Недоступно в цьому вікні".into()),3);return 0}
+                        let page=if focus::app(target).is_some_and(|n|focus::browser(&n)){focus::page(target)}else{0};
+                        sh.voice_page.store(page,Ordering::Release);
                         sh.voice_target.store(target,Ordering::Release);
                         match sh.voice.start(mic) {
                             Ok(()) => {
@@ -1812,6 +1840,7 @@ pub fn run(cfg: Config, pred: SwiftPredictor) -> Result<(), String> {
             AtomicI32::new(0),
         ],
         visible: AtomicBool::new(false),
+        voice_page:AtomicU64::new(0),
         voice_target:AtomicIsize::new(0),
         editing:AtomicBool::new(false),
         suspended: AtomicBool::new(false),
@@ -1825,7 +1854,7 @@ pub fn run(cfg: Config, pred: SwiftPredictor) -> Result<(), String> {
     let worker_shared = Arc::clone(&shared);
     let worker = thread::spawn(move || {
         let mut st = WorkerState {
-            sample:None,windows:Default::default(),active:None,
+            page:0,times:Default::default(),sample:None,windows:Default::default(),active:None,
             pred: Some(pred),
             cfg,
             context: Vec::new(),
@@ -1836,14 +1865,25 @@ pub fn run(cfg: Config, pred: SwiftPredictor) -> Result<(), String> {
         };
         let guard = privacy::Guard::new();
         while let Ok(ev) = rx.recv() {
-            if matches!(&ev, InputEvent::Char(_) | InputEvent::Space | InputEvent::Enter |
-                InputEvent::SmartPunct(_) | InputEvent::Backspace | InputEvent::ClickSuggestion(_))
-                && (st.shared.suspended.load(Ordering::Acquire)|| !guard.allowed() || !focus::allowed(focus::current(),&st.cfg.exclude) || st.active.as_ref().is_some_and(|(h,_)|*h!=focus::current())) {
-                st.active=None;
-                st.clear_prefix(true);
-                continue;
+            if matches!(&ev,InputEvent::Char(_)|InputEvent::Space|InputEvent::Enter|InputEvent::Backspace|InputEvent::ClickSuggestion(_)){
+                let h=focus::current();
+                if st.active.as_ref().is_some_and(|(old,_)|*old!=h){
+                    st.clear_prefix(true);st.active=None;st.page=0;
+                    if matches!(ev,InputEvent::ClickSuggestion(_)){continue}
+                }
+                if st.active.is_none(){st.active=focus::app(h).map(|name|(h,name));}
+                let name=st.active.as_ref().map(|x|x.1.as_str()).unwrap_or("");
+                if name.is_empty()||st.shared.suspended.load(Ordering::Acquire)||focus::excluded(name,&st.cfg.exclude)||!guard.allowed()||focus::current()!=h{
+                    st.clear_prefix(true);st.active=None;st.page=0;continue
+                }
+                if focus::browser(name){
+                    let page=focus::page(h);
+                    if page==0 || page!=st.page{
+                        st.clear_prefix(true);st.page=page;
+                        if page==0||matches!(ev,InputEvent::ClickSuggestion(_)){continue}
+                    }
+                }
             }
-            if st.active.is_none() && matches!(&ev,InputEvent::Char(_)){let h=focus::current();st.active=focus::app(h).map(|name|(h,name));}
             if !st.handle(ev) {
                 break;
             }

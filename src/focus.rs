@@ -17,3 +17,26 @@ pub fn app(h:isize)->Option<String>{
 pub fn allowed(h:isize,exclude:&str)->bool{
     app(h).is_some_and(|s|!exclude.split(';').any(|item|item.trim().eq_ignore_ascii_case(&s)))
 }
+
+pub fn browser(name:&str)->bool{
+    matches!(name,"chrome.exe"|"msedge.exe"|"firefox.exe"|"brave.exe"|"opera.exe"|"vivaldi.exe"|"browser.exe"|"zen.exe")
+}
+// Keep only an in-process fingerprint. A changed browser title invalidates context.
+pub fn page(h:isize)->u64{
+    use std::hash::{Hash,Hasher,DefaultHasher};
+    let mut buf=[0u16;512];
+    let n=unsafe{windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW(h,buf.as_mut_ptr(),512)};
+    if n<=0{return 0}
+    let mut hash=DefaultHasher::new();
+    buf[..n as usize].hash(&mut hash);
+    hash.finish()
+}
+pub fn excluded(name:&str,list:&str)->bool{
+    list.split(';').any(|v|v.trim().eq_ignore_ascii_case(name))
+}
+#[test]
+fn exclusions(){
+    assert!(excluded("chrome.exe","notepad.exe; CHROME.EXE"));
+    assert!(!excluded("chrome.exe","mychrome.exe"));
+    assert!(browser("msedge.exe"));
+}

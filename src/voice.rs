@@ -131,6 +131,7 @@ impl VoiceRecorder {
         api_key: String,
         model: String,
         lang: Lang,
+        valid:impl Fn()->bool+Send+'static,
         on_done: impl FnOnce(Result<String, String>) + Send + 'static,
     ) {
         if !self.recording.swap(false, Ordering::AcqRel) {
@@ -157,7 +158,8 @@ impl VoiceRecorder {
                 on_done(Err(err));
                 return;
             }
-            let res=if offline{local(&path,lang)}else{transcribe_wav(&path,&api_key,&model,lang)};
+            let res=if !valid(){Err("Змінився фокус. Запис скасовано".into())}
+                else if offline{local(&path,lang)}else{transcribe_wav(&path,&api_key,&model,lang,valid)};
             let _ = fs::remove_file(&path);
             busy.store(false, Ordering::Release);
             on_done(res);
@@ -179,7 +181,9 @@ fn transcribe_wav(
     api_key: &str,
     model: &str,
     lang: Lang,
+    valid:impl Fn()->bool,
 ) -> Result<String, String> {
+    if fs::metadata(path).map_err(|e|e.to_string())?.len()>24*1024*1024{return Err("Завеликий запис".into())}
     let audio = fs::read(path).map_err(|_| "Файл запису не знайдено".to_string())?;
     if audio.len() < 1024 {
         return Err("Запис занадто короткий".into());
@@ -214,6 +218,7 @@ fn transcribe_wav(
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(20))
         .build();
+    if !valid(){return Err("Змінився фокус. Запис не надіслано".into())}
     let resp = agent
         .post("https://api.groq.com/openai/v1/audio/transcriptions")
         .set("Authorization", &format!("Bearer {}", api_key.trim()))
@@ -259,4 +264,13 @@ fn local(path:&std::path::Path,lang:Lang)->Result<String,String>{
     let text=fs::read_to_string(&out).unwrap_or_default().trim().to_string();
     let _=fs::remove_file(out);
     if !ok||text.is_empty(){Err("Помилка локального розпізнавання".into())}else{Ok(text)}
+}
+
+#[test]
+fn cancelled_audio_never_posts(){
+    let p=std::env::temp_dir().join(format!("hvk-cancel-{}.wav",std::process::id()));
+    fs::write(&p,[0u8;2048]).unwrap();
+    let result=transcribe_wav(&p,"","",Lang::Uk,||false);
+    fs::remove_file(p).unwrap();
+    assert!(result.unwrap_err().contains("не надіслано"));
 }

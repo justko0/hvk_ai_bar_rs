@@ -1,3 +1,4 @@
+#[path="quality.rs"] mod quality;
 #[path="adaptive.rs"]
 mod adaptive;
 use std::collections::{HashMap, HashSet};
@@ -26,6 +27,22 @@ enum DbOp {
     Stop,
 }
 
+pub(crate) fn recover(c:&mut Connection,path:&Path)->rusqlite::Result<()>{
+    let pending=path.with_extension("pending.db");
+    if !pending.exists(){return Ok(())}
+    c.execute("ATTACH DATABASE ?1 AS pending",[pending.to_string_lossy().as_ref()])?;
+    let result=(||->rusqlite::Result<()>{
+        let tx=c.transaction()?;
+        for table in ["user_words","feedback","ngrams"]{
+            tx.execute_batch(&format!("INSERT OR REPLACE INTO main.{table} SELECT * FROM pending.{table};DELETE FROM pending.{table};"))?;
+        }
+        tx.commit()
+    })();
+    c.execute_batch("DETACH DATABASE pending;")?;
+    result?;
+    let _=fs::remove_file(pending);
+    Ok(())
+}
 fn backup(c: &Connection, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     if !c.query_row("SELECT EXISTS(SELECT 1 FROM user_words) OR EXISTS(SELECT 1 FROM feedback) OR EXISTS(SELECT 1 FROM ngrams WHERE ctx LIKE '@%')", [], |r| r.get::<_,bool>(0))? { return Ok(()); }
     let day = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs()/86400;
@@ -57,14 +74,16 @@ pub fn clear_learned_memory(db_path: &Path) -> rusqlite::Result<()> {
     if !db_path.exists() {
         return Ok(());
     }
-    let conn = Connection::open(db_path)?;
+    let mut conn = Connection::open(db_path)?;
     init_schema(&conn)?;
+    recover(&mut conn,db_path)?;
+    conn.execute_batch("BEGIN IMMEDIATE")?;
     conn.execute("DELETE FROM user_words", [])?;
     conn.execute("DELETE FROM feedback", [])?;
     conn.execute("DELETE FROM ngrams", [])?;
     let _ = conn.execute("DELETE FROM word_pairs", []);
     let _ = conn.execute("DELETE FROM word_trigrams", []);
-    conn.execute_batch("VACUUM;")?;
+    conn.execute_batch("COMMIT; VACUUM;")?;
     Ok(())
 }
 
@@ -127,24 +146,26 @@ impl SwiftPredictor {
     }
 
     fn writer_loop(db_path: PathBuf, rx: mpsc::Receiver<DbOp>) {
+        let mut connection:Option<Connection>=None;
         let mut batch = Vec::new();
+        let log=db_path.with_extension("write-error.log");
+        let mut failures=0;
+
         let mut done = false;
-        while !done {
+        while !done || !batch.is_empty() {
             if batch.is_empty() { match rx.recv() {
                 Ok(DbOp::Stop) | Err(_) => break,
                 Ok(op) => batch.push(op),
             } }
-            while batch.len() < 100 {
+            let since=Instant::now();
+            while batch.len() < 200 && !done && since.elapsed()<Duration::from_millis(250) {
                 match rx.recv_timeout(Duration::from_millis(75)) {
                     Ok(DbOp::Stop) | Err(RecvTimeoutError::Disconnected) => { done = true; break; }
                     Err(RecvTimeoutError::Timeout) => break,
                     Ok(op) => batch.push(op),
                 }
             }
-            let save = || -> rusqlite::Result<()> {
-                let mut c = Connection::open(&db_path)?;
-                c.busy_timeout(Duration::from_secs(2))?;
-                init_schema(&c)?;
+            let save = |c:&mut Connection| -> rusqlite::Result<()> {
                 let tx = c.transaction()?;
                 for op in &batch {
                     match op {
@@ -156,12 +177,44 @@ impl SwiftPredictor {
                 }
                 tx.commit()
             };
-            if save().is_ok() || save().is_ok() {
-                batch.clear();
-            } else {
-                let _ = fs::write(db_path.with_extension("write-error.log"),"SQLite write failed. Check disk space and permissions.");
-                thread::sleep(Duration::from_millis(500));
-                if done || batch.len() >= 100 { if save().is_err() { break; } batch.clear(); }
+            let result=(||->rusqlite::Result<()>{
+                if connection.is_none(){
+                    let mut c=Connection::open(&db_path)?;
+                    c.busy_timeout(Duration::from_millis(900))?;
+                    init_schema(&c)?;
+                    recover(&mut c,&db_path)?;
+                    connection=Some(c);
+                }
+                save(connection.as_mut().unwrap())
+            })();
+            if result.is_ok(){
+                if failures>0 || log.exists(){let _=fs::remove_file(&log);}
+                batch.clear();failures=0;
+            }else{
+                connection=None;
+                failures+=1;
+                let _=fs::write(&log,"SQLite unavailable. Pending changes will be retried.");
+                let fallback=(||->rusqlite::Result<()>{
+                    let mut c=Connection::open(db_path.with_extension("pending.db"))?;
+                    init_schema(&c)?;
+                    save(&mut c)
+                })();
+                if fallback.is_ok(){batch.clear();failures=0;}
+                else if failures<4 {
+                    thread::sleep(Duration::from_millis(250));
+                    continue;
+                }else{
+                    let _=fs::write(&log,"Both SQLite stores failed. Some changes could not be saved.");
+                    if done{break}
+                    thread::sleep(Duration::from_millis(500));
+                    {
+                        for _ in 0..4096 {match rx.try_recv(){
+                            Ok(DbOp::Stop)|Err(mpsc::TryRecvError::Disconnected)=>{done=true;break},
+                            Ok(op)=>batch.push(op),
+                            Err(_)=>break
+                        }}
+                    }
+                }
             }
         }
     }
@@ -281,8 +334,9 @@ impl SwiftPredictor {
         }
         self.read_dic_file(&custom_dic, None, 50);
 
-        if let Ok(conn) = Connection::open(&self.db_path) {
+        if let Ok(mut conn) = Connection::open(&self.db_path) {
             let _ = init_schema(&conn);
+            if recover(&mut conn,&self.db_path).is_err(){let _=fs::write(self.db_path.with_extension("write-error.log"),"Recovery pending");}
             self.model = adaptive::Model::load(&conn,self.db_tx.clone());
             let path = self.db_path.with_extension("shortcuts.txt");
             if !cfg!(test) && !path.exists() { let _ = fs::write(&path,"# код=повна фраза\n"); }
@@ -376,7 +430,7 @@ impl SwiftPredictor {
             .query_row("SELECT COUNT(*) FROM ngrams", [], |r| r.get(0))
             .unwrap_or(0);
         let _=conn.execute_batch("PRAGMA optimize;
-            DELETE FROM feedback WHERE k LIKE 'ctx:%' AND d < CAST(strftime('%s','now') AS INTEGER)/86400-365 AND ABS(v)<0.3;");
+            DELETE FROM feedback WHERE (k LIKE 'ctx:%' OR k LIKE 'miss:%' OR k LIKE 'fix:%') AND d < CAST(strftime('%s','now') AS INTEGER)/86400-365 AND ABS(v)<0.3;");
         if n > MAX_NGRAMS {
             let _ = conn.execute("DELETE FROM ngrams WHERE rowid IN
                 (SELECT rowid FROM ngrams ORDER BY freq ASC, rowid ASC LIMIT ?1)",
@@ -432,9 +486,9 @@ impl SwiftPredictor {
         self.model.touch(&w);
         let _ = self.db_tx.send(DbOp::Word(w.clone(), new_f));
 
-        let start = history.len().saturating_sub(3).max(history.iter().rposition(|w| w == BOS).unwrap_or(0));
+        let start = history.len().saturating_sub(5).max(history.iter().rposition(|w| w == BOS).unwrap_or(0));
         let hist = &history[start..];
-        for n in 1..=3 {
+        for n in 1..=5 {
             if hist.len() < n {
                 break;
             }
@@ -454,7 +508,7 @@ impl SwiftPredictor {
     }
 
     fn next_dist(&self, context: &[String]) -> HashMap<String, f64> {
-        let start = context.len().saturating_sub(3).max(context.iter().rposition(|w| w == BOS).unwrap_or(0));
+        let start = context.len().saturating_sub(5).max(context.iter().rposition(|w| w == BOS).unwrap_or(0));
         let ctx = &context[start..];
         let mut dist: HashMap<String, f64> = HashMap::new();
         for &(n, wt) in &[(3usize, 0.5f64), (2, 0.3), (1, 0.2)] {
@@ -503,6 +557,18 @@ impl SwiftPredictor {
         chain.push(first.to_string());
         let mut extra = Vec::new();
         for _ in 0..max_extra {
+            if chain.len()>=3 {
+                let mut picked=None;
+                for n in (3..=chain.len().min(5)).rev(){
+                    let key=format!("@{}",chain[chain.len()-n..].join(" "));
+                    if let Some(d)=self.ngrams.get(&key){
+                        if let Some((word,&count))=d.iter().max_by_key(|kv|kv.1){
+                            if count>=2 && count as f64>=0.7*self.ngram_tot[&key] as f64{picked=Some(word.clone());break}
+                        }
+                    }
+                }
+                if let Some(word)=picked {chain.push(word.clone());extra.push(word);continue}
+            }
             if chain.len() < 2 {
                 break;
             }
@@ -545,7 +611,12 @@ impl SwiftPredictor {
         }
         let mut dist = self.next_dist(context);
         dist.remove(BOS);
-        let mut ranked: Vec<(String, f64)> = dist.into_iter().collect();
+        let prev=context.last().map(String::as_str).unwrap_or("");
+        let hour=quality::hour();
+        let mut ranked: Vec<(String, f64)> = dist.into_iter().map(|(w,v)|{
+            let prior=quality::prior(prev,&w,hour);
+            (w,v+prior)
+        }).collect();
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
         let mut out = Vec::new();
@@ -556,15 +627,17 @@ impl SwiftPredictor {
                 continue;
             }
             let mut parts = vec![self.fmt(&w, false)];
-            for r in self.extend_phrase(context, &w, 2) {
+            for r in self.extend_phrase(context, &w, 4) {
+                if self.model.blocked.contains(&r)||parts.last().is_some_and(|last|clean_token(last)==r){break}
                 parts.push(self.fmt(&r, false));
             }
             out.push(parts.join(" "));
-            if out.len() >= limit {
+            if out.len() >= limit.max(40) {
                 break;
             }
         }
         self.model.rerank(&mut out,context.last().map(String::as_str).unwrap_or(""));
+        out.truncate(limit);
         out
     }
 
@@ -726,23 +799,31 @@ impl SwiftPredictor {
         let compare = |a: &(f64, String), b: &(f64, String)| {
             b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
         };
-        if ranked.len() > limit {
-            ranked.select_nth_unstable_by(limit, compare);
-            ranked.truncate(limit);
+        let pool_size=limit.max(40);
+        if ranked.len() > pool_size {
+            ranked.select_nth_unstable_by(pool_size, compare);
+            ranked.truncate(pool_size);
         }
         ranked.sort_by(compare);
         if self.corrections_enabled && p_chars.len() >= 3 && p_chars.len() <= 36 && !freq.contains_key(&p) {
             let mut fixes: Vec<_> = self.corrections(&p_chars, lang).into_iter()
                 .filter(|w| !w.starts_with(&p))
-                .map(|w| (score_of(&w), w)).collect();
+                .map(|w| (score_of(&w)+6000.0*self.model.preference(&p,&w)+if quality::adjacent(&p_chars,&w){850.0}else{0.0}, w)).collect();
             fixes.sort_by(compare);
             if let Some((score, word)) = fixes.into_iter().next() {
                 let position = if ranked.is_empty() || score > ranked[0].0 + 1500.0 { 0 } else { 1 };
                 ranked.insert(position, (score, word));
-                ranked.truncate(limit);
+                ranked.truncate(pool_size);
             }
         }
-        pool.extend(ranked.into_iter().map(|(_, w)| w));
+        let prev=context_words.last().map(String::as_str).unwrap_or("");
+        let hour=quality::hour();
+        let mut candidates:Vec<_>=ranked.into_iter().enumerate().filter(|(_,(_,w))|!self.model.blocked.contains(w)).map(|(i,(_,w))|{
+            let score=self.model.score(&w,prev,i)+quality::prior(prev,&w,hour)+self.model.preference(&p,&w);
+            (score,w)
+        }).collect();
+        candidates.sort_by(|a,b|b.0.total_cmp(&a.0));
+        pool.extend(candidates.into_iter().take(limit).map(|(_,w)|w));
 
         let mut seen: HashSet<String> = pool.iter().cloned().collect();
         let mut results: Vec<String> = pool.into_iter().map(|w| self.fmt(&w, is_cap)).collect();
@@ -793,7 +874,7 @@ impl SwiftPredictor {
             results.insert(1.min(results.len()), prefix.to_string());
             results.truncate(limit);
         }
-        self.model.rerank(&mut results,context_words.last().map(String::as_str).unwrap_or(""));
+        results.retain(|w|!self.model.blocked.contains(&adaptive::first(w)));
         if self.corrections_enabled && p_chars.len() >= 3 && !self.is_known(&p) {
             if let Some(other) = adaptive::layout(&p) {
                 if self.is_known(&other) && !self.model.blocked.contains(&other) {
@@ -866,6 +947,13 @@ mod tests {
             for typo in ["пивіт", "приивіт", "привит", "првиіт", "оривіт", "ривіт"] {
                 assert_eq!(p.get_prefix_matches(typo, &[], 1, false), vec!["привіт"], "{typo}");
             }
+            for i in 0..12 {
+                let word=format!("test{}",(b'a'+i) as char);
+                p.set_word(Lang::En,&word,5000-i as i64,false,true);
+                p.everyday[1].insert(word);
+            }
+            p.model.vote("testl","",10,true);
+            assert_eq!(p.get_prefix_matches("test",&[],3,false)[0],"testl");
             assert_eq!(p.get_prefix_matches("hlelo", &[], 1, false), vec!["hello"]);
             assert_eq!(p.predict_next(&["привіт".into(), BOS.into()], 3), Vec::<String>::new());
         }
@@ -879,4 +967,16 @@ mod tests {
         }
         let _ = fs::remove_dir(dir);
     }
+}
+
+#[test]
+fn pending_replay(){
+    let path=std::env::temp_dir().join(format!("hvk-replay-{}.db",std::process::id()));
+    let p=Connection::open(path.with_extension("pending.db")).unwrap();
+    init_schema(&p).unwrap();
+    p.execute("INSERT INTO user_words VALUES('hello',10)",[]).unwrap();drop(p);
+    let mut c=Connection::open_in_memory().unwrap();
+    init_schema(&c).unwrap();
+    recover(&mut c,&path).unwrap();recover(&mut c,&path).unwrap();
+    assert_eq!(c.query_row("SELECT SUM(freq) FROM user_words",[],|r|r.get::<_,i64>(0)).unwrap(),10);
 }

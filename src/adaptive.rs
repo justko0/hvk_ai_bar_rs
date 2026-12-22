@@ -64,6 +64,7 @@ impl Model {
     pub fn vote(&mut self,word:&str,prev:&str,rank:usize,yes:bool){
         self.today=day();
         let w=first(word);if w.is_empty(){return}
+        if yes{self.put(format!("miss:{w}"),0.0);}
         let target=if yes {1.0}else{0.0};
         let error=target-1.0/(1.0+(-self.score(&w,prev,rank)).exp());
         for (i,x) in self.hidden(&w,prev,rank).iter().enumerate(){
@@ -74,6 +75,17 @@ impl Model {
             let v=self.value(&k)*self.decay(&k);
             self.put(k,(v+if yes {1.0}else{-0.15}).clamp(-3.0,8.0));
         }
+    }
+    pub fn correction(&mut self,typed:&str,word:&str){
+        let p=clean_token(typed);
+        let w=first(word);
+        if p.chars().count()<3||p.len()>96||w.is_empty()||w.starts_with(&p){return}
+        let key=format!("fix:{p}:{w}");
+        self.put(key.clone(),(self.value(&key)*self.decay(&key)+1.0).min(6.0));
+    }
+    pub fn preference(&self,p:&str,w:&str)->f64{
+        let k=format!("fix:{p}:{w}");
+        (self.value(&k)*self.decay(&k)*0.55).min(2.0)
     }
     pub fn shown(&mut self){
         self.put("stats:shown".into(),self.value("stats:shown")+1.0);
@@ -86,6 +98,17 @@ impl Model {
         if center {self.put("stats:center".into(),self.value("stats:center")+1.0);}
     }
     pub fn measure(&mut self,choices:&[String],word:&str){
+        if let Some(top)=choices.first(){
+            let w=first(top);
+            if w!=word && !w.is_empty(){
+                let k=format!("miss:{w}");
+                let misses=self.value(&k)*self.decay(&k)+1.0;
+                if misses>=2.9{
+                    self.put(w.clone(),(self.value(&w)*self.decay(&w)-0.08).max(-3.0));
+                    self.put(k,0.0);
+                }else{self.put(k,misses);}
+            }
+        }
         for (key,hit) in [("samples",true),("one",choices.first().is_some_and(|s|first(s)==word)),("three",choices.iter().take(3).any(|s|first(s)==word))]{
             if hit{let k=format!("metric:{key}");self.put(k.clone(),self.value(&k)+1.0);}
         }
@@ -111,6 +134,9 @@ fn votes(){
     m.rerank(&mut v,"друже");assert_eq!(v[0],"привіт");
     m.hide("привіт");m.rerank(&mut v,"друже");assert_eq!(v,vec!["просто"]);
     m.measure(&["a".into(),"b".into()],"b");assert_eq!(m.value("metric:one"),0.0);assert_eq!(m.value("metric:three"),1.0);
+    m.correction("привт","привіт");
+    assert!(m.preference("привт","привіт")>0.0);
+    assert_eq!(m.preference("прив","привіт"),0.0);
     m.restore();assert!(m.blocked.is_empty());
     assert_eq!(layout("ghbdsn").unwrap(),"привіт");
 }

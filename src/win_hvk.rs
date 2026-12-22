@@ -244,7 +244,7 @@ fn unicode_input(unit: u16, flags: u32) -> INPUT {
     }
 }
 
-pub fn paste_text_instantly(text: &str, backspace_count: usize) {
+pub fn paste_text_instantly(text: &str, backspace_count: usize) -> bool {
     let mut events = Vec::with_capacity(backspace_count * 2 + text.len() * 4);
     for _ in 0..backspace_count {
         events.push(vk_input(VK_BACK, 0));
@@ -259,11 +259,12 @@ pub fn paste_text_instantly(text: &str, backspace_count: usize) {
     }
     if !events.is_empty() {
         unsafe {
-            SendInput(
+            return SendInput(
                 events.len() as u32,
                 events.as_ptr(),
                 size_of::<INPUT>() as i32,
-            );
+            )==events.len() as u32;
         }
     }
+    true
 }

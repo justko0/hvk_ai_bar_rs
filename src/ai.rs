@@ -10,7 +10,10 @@ use crate::text::{cap_first, clean_ai_token, detect_lang, Lang, BOS};
 
 type CacheKey = (String, Lang, usize, Vec<String>);
 
+type Job=Box<dyn FnOnce()+Send>;
 pub struct AiClient {
+    pending:Arc<Mutex<Option<Job>>>,
+    wake:std::sync::mpsc::SyncSender<()>,
     pause:AtomicU64,
     pub status:Mutex<String>,
     agent: ureq::Agent,
@@ -19,7 +22,16 @@ pub struct AiClient {
 
 impl AiClient {
     pub fn new() -> Self {
+        let pending:Arc<Mutex<Option<Job>>>=Arc::new(Mutex::new(None));
+        let queue=pending.clone();
+        let (wake,rx)=std::sync::mpsc::sync_channel(1);
+        thread::spawn(move||while rx.recv().is_ok(){
+            while rx.recv_timeout(Duration::from_millis(300)).is_ok(){}
+            let job=queue.lock().unwrap_or_else(|e|e.into_inner()).take();
+            if let Some(job)=job{job();}
+        });
         Self {
+            pending,wake,
             pause:AtomicU64::new(0),status:Mutex::new("Запитів ще не було".into()),
             agent: ureq::AgentBuilder::new()
                 .timeout(Duration::from_secs(5))
@@ -48,9 +60,9 @@ impl AiClient {
         if words.is_empty() || api_key.trim().is_empty() || needed == 0 {
             return;
         }
-        let client = Arc::clone(self);
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(300));
+        let weak=Arc::downgrade(self);
+        let job:Job=Box::new(move || {
+            let Some(client)=weak.upgrade() else{return};
             if req_counter.load(Ordering::Acquire) != req_id {
                 return;
             }
@@ -96,6 +108,7 @@ impl AiClient {
                     "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
                 );
                 let mut fetched = Vec::new();
+                if req_counter.load(Ordering::Acquire)!=req_id{return}
                 let response = client
                     .agent
                     .post(&url)
@@ -172,9 +185,12 @@ impl AiClient {
                 on_done(merged, added);
             }
         });
+        *self.pending.lock().unwrap_or_else(|e|e.into_inner())=Some(job);
+        let _=self.wake.try_send(());
     }
 
     pub fn clear_cache(&self) {
+        self.pending.lock().unwrap_or_else(|e|e.into_inner()).take();
         self.pause.store(0,Ordering::Release);
         if let Ok(mut c) = self.cache.lock() {
             c.clear();

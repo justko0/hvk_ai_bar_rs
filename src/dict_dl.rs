@@ -342,12 +342,15 @@ fn build_en_scores(agent: &ureq::Agent, cb: &dyn Fn(&str)) -> HashMap<String, i6
 fn write_dic(path: &Path, scores: &HashMap<String, i64>) -> Result<(), String> {
     let mut ordered: Vec<(&String, &i64)> = scores.iter().collect();
     ordered.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
-    let file = File::create(path).map_err(|e| e.to_string())?;
+    let tmp=path.with_extension(format!("dic.{}.tmp",std::process::id()));
+    let file = File::create(&tmp).map_err(|e| e.to_string())?;
     let mut w = BufWriter::new(file);
     for (word, wt) in ordered {
         writeln!(w, "{word}\t{wt}").map_err(|e| e.to_string())?;
     }
-    w.flush().map_err(|e| e.to_string())
+    w.flush().and_then(|_|w.get_ref().sync_all()).map_err(|e|e.to_string())?;
+    drop(w);
+    fs::rename(tmp,path).map_err(|e|e.to_string())
 }
 
 fn split_tokens(phrase: &str, ok_char: fn(char) -> bool) -> Vec<String> {
@@ -400,18 +403,18 @@ fn seed_context_db(db_path: &Path) -> Result<(), String> {
     conn.execute_batch("BEGIN IMMEDIATE;")
         .map_err(|e| e.to_string())?;
     for (w, f) in word_rows {
-        let _ = conn.execute(
+        conn.execute(
             "INSERT INTO user_words (word, freq) VALUES (?1, ?2) \
              ON CONFLICT(word) DO UPDATE SET freq = MAX(freq, excluded.freq)",
             params![w, f],
-        );
+        ).map_err(|e|e.to_string())?;
     }
     for ((ctx, nxt), f) in ng_rows {
-        let _ = conn.execute(
+        conn.execute(
             "INSERT INTO ngrams (ctx, next, freq) VALUES (?1, ?2, ?3) \
              ON CONFLICT(ctx, next) DO UPDATE SET freq = MAX(freq, excluded.freq)",
             params![ctx, nxt, f],
-        );
+        ).map_err(|e|e.to_string())?;
     }
     conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
     Ok(())
