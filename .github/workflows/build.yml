@@ -1,0 +1,19 @@
+name: Build HVK AI Bar (Rust)
+
+on:
+  push:
+    branches: ["main", "master"]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release exe
+        run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hvk_ai_bar-windows-x64
+          path: target/release/hvk_ai_bar.exe
