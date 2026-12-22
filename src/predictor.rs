@@ -800,6 +800,17 @@ impl SwiftPredictor {
         limit: usize,
         cap_start: bool,
     ) -> Vec<String> {
+        self.get_prefix_matches_inner(prefix, context_words, limit, cap_start, true)
+    }
+
+    fn get_prefix_matches_inner(
+        &mut self,
+        prefix: &str,
+        context_words: &[String],
+        limit: usize,
+        cap_start: bool,
+        allow_flip: bool,
+    ) -> Vec<String> {
         let p = clean_token(prefix);
         if p.is_empty() || limit == 0 {
             return Vec::new();
@@ -945,10 +956,10 @@ impl SwiftPredictor {
             results.insert(1.min(results.len()), prefix.to_string());
             results.truncate(limit);
         }
-        if results.is_empty() && p_chars.len() >= 2 {
+        if allow_flip && results.is_empty() && p_chars.len() >= 2 {
             let flipped = flip_layout(&p);
             if flipped != p && !flipped.is_empty() && detect_lang(&flipped) != lang {
-                let alt = self.get_prefix_matches(&flipped, context_words, limit, cap_start);
+                let alt = self.get_prefix_matches_inner(&flipped, context_words, limit, cap_start, false);
                 if !alt.is_empty() {
                     return alt;
                 }

@@ -83,7 +83,6 @@ impl VoiceRecorder {
                         if active {
                             let _ = mci("stop hvkrec");
                             let _ = mci("close hvkrec");
-                            active = false;
                         }
                         break;
                     }
