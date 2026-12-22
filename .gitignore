@@ -1,13 +1,5 @@
-/target/
-*.db
-*.db-wal
-*.db-shm
-config.ini
-crash.log
-best_*.dic
-
-HVK_Data/
-dialog.txt
+target/
+config.json
 memory.json
-memory-*.json
-custom.dic
+api_keys.json
+*.log
