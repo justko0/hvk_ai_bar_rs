@@ -134,7 +134,9 @@ fn transfer_memory(db: &std::path::Path, dir: &std::path::Path, action: u32)
         let mut out = std::io::BufWriter::new(file);
         serde_json::to_writer(&mut out, &(snapshot.0,snapshot.1,feedback))?;
         std::io::Write::flush(&mut out)?;
+        out.get_ref().sync_all()?;
         drop(out);
+        if fs::metadata(&tmp)?.len()>64*1024*1024{fs::remove_file(&tmp)?;return Err("Експорт перевищує 64 МБ. Використай резервну копію SQLite".into())}
         if dest.exists(){fs::copy(&dest,dir.join(format!("memory-{stamp}.json")))?;}
         fs::rename(tmp,dest)?;
         return Ok(name);
@@ -211,7 +213,12 @@ fn dialog_roundtrip() {
     let db = dir.join("first.db");
     fs::write(dir.join("dialog.txt"), "Я\nЯ: Привіт як ти?\nДруг: чужий текст\nЯ: привіт як ти").unwrap();
     transfer_memory(&db, &dir, CHAT).unwrap();
+    rusqlite::Connection::open(&db).unwrap().execute("INSERT INTO feedback VALUES ('net:1',0.12,20500)",[]).unwrap();
     let name = transfer_memory(&db, &dir, EXPORT).unwrap();
+    assert_eq!(name,"memory.json");
+    let work=dir.join("hvk_work.db");
+    assert_eq!(transfer_memory(&work,&dir,EXPORT).unwrap(),"memory-work.json");
+    assert!(!fs::read_to_string(dir.join("memory-work.json")).unwrap().contains("привіт"));
     let raw = fs::read_to_string(dir.join(&name)).unwrap();
     assert!(!raw.contains("чужий"));
     assert!(raw.contains("@привіт як"));
@@ -221,8 +228,10 @@ fn dialog_roundtrip() {
     let c = rusqlite::Connection::open(db2).unwrap();
     let n: i64 = c.query_row("SELECT freq FROM ngrams WHERE ctx='@привіт як' AND next='ти'", [], |r| r.get(0)).unwrap();
     assert_eq!(n, 2);
+    let weight:f64=c.query_row("SELECT v FROM feedback WHERE k='net:1'",[],|r|r.get(0)).unwrap();
+    assert_eq!(weight,0.12);
     drop(c);
-    for file in ["first.db","second.db","dialog.txt", &name] {
+    for file in ["memory-work.json","hvk_work.db","first.db","second.db","dialog.txt", &name] {
         fs::remove_file(dir.join(file)).unwrap();
     }
     let _ = fs::remove_dir(dir);
@@ -288,6 +297,7 @@ struct AppShared {
     hvk_rect: [AtomicI32; 4],
     visible: AtomicBool,
     voice_target:AtomicIsize,
+    editing:AtomicBool,
     suspended: AtomicBool,
     auto_space: AtomicBool,
     smart_punct: AtomicBool,
@@ -613,7 +623,7 @@ impl WorkerState {
                     pred.model.hide(&word);
                     self.shared.ai_req_id.fetch_add(1,Ordering::AcqRel);
                 }
-                set_status(&self.shared, Some(format!("Видалено: {word}")), 3);
+                set_status(&self.shared, Some(format!("Приховано: {word}")), 3);
                 self.show_prefix();
             }
             InputEvent::RestoreWords => {
@@ -880,7 +890,7 @@ impl WorkerState {
 unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         if let Some(sh) = SHARED.get() {
-            if !sh.suspended.load(Ordering::Acquire) {
+            if !sh.suspended.load(Ordering::Acquire) && !sh.editing.load(Ordering::Acquire) {
                 let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
                 if (kb.flags & LLKHF_INJECTED) != 0 && kb.dwExtraInfo == INJECT_MAGIC {
                     return CallNextHookEx(0, code, wparam, lparam);
@@ -967,6 +977,7 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
                 let in_hvk = hvk.width() > 0 && hvk.contains(ms.pt.x, ms.pt.y);
                 let in_bar = sh.visible.load(Ordering::Acquire) && bar.contains(ms.pt.x, ms.pt.y);
                 if !in_hvk && !in_bar {
+                    sh.voice_target.store(0,Ordering::Release);
                     let _ = sh.tx.send(InputEvent::ResetHistory);
                 }
             }
@@ -995,6 +1006,7 @@ unsafe extern "system" fn win_event_proc(
             sh.last_fg_hwnd.store(hwnd, Ordering::Relaxed);
             sh.mods_down.store(0, Ordering::Release);
             sh.voice_target.store(0,Ordering::Release);
+            sh.auto_space.store(false,Ordering::Release);
             let _=sh.tx.send(InputEvent::Window(hwnd));
         }
     } else if event == EVENT_OBJECT_LOCATIONCHANGE
@@ -1309,12 +1321,10 @@ fn spawn_download_and_reload(sh: Arc<AppShared>) {
     });
 }
 
-unsafe fn show_settings_menu(hwnd: HWND, sh: &Arc<AppShared>) {
-    let menu = CreatePopupMenu();
-    let cfg=sh.cfg.lock().unwrap_or_else(|e|e.into_inner()).clone();
+unsafe fn make_menu(cfg:&Config,autostart:bool,smart_punct:bool,paused:bool)->isize{
+    let menu=CreatePopupMenu();
+    if menu==0{return 0}
     let enabled=cfg.gemini_enabled;
-    let autostart=config::is_autostart_enabled();
-    let smart_punct=cfg.smart_punct;
     let group=|name:&str,items:&[(u32,&str,bool)]|{
         let h=if name.is_empty(){menu}else{
             let h=CreatePopupMenu();
@@ -1331,9 +1341,21 @@ unsafe fn show_settings_menu(hwnd: HWND, sh: &Arc<AppShared>) {
     group("Штучний інтелект",&[(GEMINI,"Gemini за низької впевненості",enabled),(1100,"Ключі, моделі й перевірка API…",false)]);
     group("Голос",&[(1100,if cfg.offline{"whisper.cpp • налаштування…"}else{"Groq • налаштування…"},false)]);
     group("",&[(MENU_PROFILE,if cfg.profile=="work"{"Робочий → Особистий"}else{"Особистий → Робочий"},false),(1100,"Оформлення…",false)]);
-    group("Приватність",&[(1103,"Інкогніто",sh.suspended.load(Ordering::Acquire)),(1100,"Винятки програм…",false)]);
+    group("Приватність",&[(1103,"Інкогніто",paused),(1100,"Винятки програм…",false)]);
     group("",&[(MENU_STATS,"Статистика прогнозів",false)]);
     group("Система",&[(MENU_AUTOSTART,"Автозапуск",autostart),(FOLDER,"Папка даних",false),(MENU_OPEN_CFG,"Відкрити config.ini",false),(MENU_RELOAD,"Перечитати конфіг і словники",false),(1102,"Діагностика",false),(1104,"Збірки на GitHub",false)]);
+
+    menu
+}
+
+unsafe fn show_settings_menu(hwnd: HWND, sh: &Arc<AppShared>) {
+    if sh.editing.load(Ordering::Acquire){return}
+    let cfg=sh.cfg.lock().unwrap_or_else(|e|e.into_inner()).clone();
+    let enabled=cfg.gemini_enabled;
+    let autostart=config::is_autostart_enabled();
+    let smart_punct=cfg.smart_punct;
+    let menu=make_menu(&cfg,autostart,smart_punct,sh.suspended.load(Ordering::Acquire));
+    if menu==0{return}
     let mut pt = POINT { x: 0, y: 0 };
     GetCursorPos(&mut pt);
     let bar = load_rect(&sh.bar_rect);
@@ -1358,7 +1380,7 @@ unsafe fn show_settings_menu(hwnd: HWND, sh: &Arc<AppShared>) {
     PostMessageW(hwnd, WM_NULL, 0, 0);
     DestroyMenu(menu);
 
-    if sh.suspended.load(Ordering::Acquire)&&cmd!=1103&&cmd!=1102{return}
+    if sh.suspended.load(Ordering::Acquire)&&cmd!=1103&&cmd!=1102{set_status(sh,Some("Спершу вимкни інкогніто".into()),3);return}
     if sh.dl_busy.load(Ordering::Acquire)&&cmd!=1102&&cmd!=1103{set_status(sh,Some("Триває оновлення".into()),3);return}
     match cmd {
         1100=>settings::open(Arc::clone(sh)),
@@ -1621,6 +1643,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             0
         }
         WM_RBUTTONDOWN => {
+            if sh.suspended.load(Ordering::Acquire){return 0}
             let x = (lparam & 0xFFFF) as i16 as i32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
             let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
@@ -1718,6 +1741,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                 }
                 Hit::Learn => {
+                    if sh.suspended.load(Ordering::Acquire){return 0}
                     let _ = sh.tx.send(InputEvent::ToggleLearn);
                 }
                 Hit::Settings => show_settings_menu(hwnd, sh),
@@ -1789,6 +1813,7 @@ pub fn run(cfg: Config, pred: SwiftPredictor) -> Result<(), String> {
         ],
         visible: AtomicBool::new(false),
         voice_target:AtomicIsize::new(0),
+        editing:AtomicBool::new(false),
         suspended: AtomicBool::new(false),
         auto_space: AtomicBool::new(false),
         smart_punct: AtomicBool::new(cfg.smart_punct),
@@ -1813,11 +1838,12 @@ pub fn run(cfg: Config, pred: SwiftPredictor) -> Result<(), String> {
         while let Ok(ev) = rx.recv() {
             if matches!(&ev, InputEvent::Char(_) | InputEvent::Space | InputEvent::Enter |
                 InputEvent::SmartPunct(_) | InputEvent::Backspace | InputEvent::ClickSuggestion(_))
-                && (st.shared.suspended.load(Ordering::Acquire)|| !guard.allowed() || !focus::allowed(focus::current(),&st.cfg.exclude)) {
+                && (st.shared.suspended.load(Ordering::Acquire)|| !guard.allowed() || !focus::allowed(focus::current(),&st.cfg.exclude) || st.active.as_ref().is_some_and(|(h,_)|*h!=focus::current())) {
+                st.active=None;
                 st.clear_prefix(true);
                 continue;
             }
-            if st.active.is_none(){let h=focus::current();st.active=focus::app(h).map(|name|(h,name));}
+            if st.active.is_none() && matches!(&ev,InputEvent::Char(_)){let h=focus::current();st.active=focus::app(h).map(|name|(h,name));}
             if !st.handle(ev) {
                 break;
             }
@@ -1910,4 +1936,31 @@ pub fn run(cfg: Config, pred: SwiftPredictor) -> Result<(), String> {
         LOCAL_UI_PTR = ptr::null_mut();
     }
     Ok(())
+}
+
+#[test]
+fn menu_commands_and_dpi(){
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetMenuItemCount,GetMenuItemID,GetSubMenu};
+    unsafe{
+        let menu=make_menu(&Config::default(),false,true,false);
+        assert_ne!(menu,0);
+        let mut ids=HashSet::new();
+        for i in 0..GetMenuItemCount(menu){
+            let sub=GetSubMenu(menu,i);
+            if sub==0 {ids.insert(GetMenuItemID(menu,i));}
+            else {for j in 0..GetMenuItemCount(sub){ids.insert(GetMenuItemID(sub,j));}}
+        }
+        DestroyMenu(menu);
+        for id in [MENU_PROFILE,MENU_STATS,MENU_RESET_MEM,MENU_OPEN_CFG,MENU_RELOAD,MENU_SMART_PUNCT,MENU_AUTOSTART,MENU_DOWNLOAD,CHAT,IMPORT,EXPORT,FOLDER,GEMINI,1099,1100,1101,1102,1103,1104]{
+            assert!(ids.contains(&id),"missing {id}");
+        }
+    }
+    for scale in [1.0,1.25,1.5,2.0]{
+        for count in [3,5]{
+            let l=compute_layout(960,72,count,scale);
+            for (i,r) in l.sugs.iter().enumerate(){assert!(hit_test(&l,(r.left+r.right)/2,36)==Hit::Sug(i));}
+            assert!(hit_test(&l,l.settings.left+1,36)==Hit::Settings);
+            assert!(hit_test(&l,l.mic.left+1,36)==Hit::Mic);
+        }
+    }
 }

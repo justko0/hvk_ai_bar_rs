@@ -27,7 +27,7 @@ enum DbOp {
 }
 
 fn backup(c: &Connection, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    if cfg!(test) || !c.query_row("SELECT EXISTS(SELECT 1 FROM user_words)", [], |r| r.get::<_,bool>(0))? { return Ok(()); }
+    if !c.query_row("SELECT EXISTS(SELECT 1 FROM user_words) OR EXISTS(SELECT 1 FROM feedback) OR EXISTS(SELECT 1 FROM ngrams WHERE ctx LIKE '@%')", [], |r| r.get::<_,bool>(0))? { return Ok(()); }
     let day = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs()/86400;
     let dir = path.with_extension("backups");
     fs::create_dir_all(&dir)?;
@@ -375,7 +375,8 @@ impl SwiftPredictor {
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM ngrams", [], |r| r.get(0))
             .unwrap_or(0);
-        let _=conn.execute_batch("PRAGMA optimize; DELETE FROM feedback WHERE k LIKE 'hide:%' AND v=0;");
+        let _=conn.execute_batch("PRAGMA optimize;
+            DELETE FROM feedback WHERE k LIKE 'ctx:%' AND d < CAST(strftime('%s','now') AS INTEGER)/86400-365 AND ABS(v)<0.3;");
         if n > MAX_NGRAMS {
             let _ = conn.execute("DELETE FROM ngrams WHERE rowid IN
                 (SELECT rowid FROM ngrams ORDER BY freq ASC, rowid ASC LIMIT ?1)",
@@ -868,6 +869,11 @@ mod tests {
             assert_eq!(p.get_prefix_matches("hlelo", &[], 1, false), vec!["hello"]);
             assert_eq!(p.predict_next(&["привіт".into(), BOS.into()], 3), Vec::<String>::new());
         }
+        let backups=dir.join("hvk_context_memory.backups");
+        let copy=fs::read_dir(&backups).unwrap().next().unwrap().unwrap().path();
+        let snapshot=Connection::open(&copy).unwrap();
+        let count:i64=snapshot.query_row("SELECT count(*) FROM user_words",[],|r|r.get(0)).unwrap();
+        assert!(count>0);drop(snapshot);fs::remove_file(copy).unwrap();fs::remove_dir(backups).unwrap();
         for name in ["test.dic", "hvk_context_memory.db"] {
             fs::remove_file(dir.join(name)).unwrap();
         }

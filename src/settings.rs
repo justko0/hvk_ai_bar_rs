@@ -75,12 +75,7 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
     }
     DefWindowProcW(h,msg,w,l)
 }
-pub fn open(sh:Arc<AppShared>){
-    if sh.voice.is_recording()||sh.dl_busy.load(Ordering::Acquire){set_status(&sh,Some("Заверш поточну операцію".into()),3);return}
-    if sh.suspended.swap(true,Ordering::AcqRel){return}
-    let _=sh.tx.send(InputEvent::ResetHistory);
-    thread::spawn(move||unsafe{
-        let c=sh.cfg.lock().unwrap_or_else(|e|e.into_inner()).clone();
+unsafe fn build_window(c:Config)->HWND{
         let inst=GetModuleHandleW(ptr::null());
         let class=wide("HvkOptionsV2");
         let mut wc:WNDCLASSW=std::mem::zeroed();
@@ -118,12 +113,41 @@ pub fn open(sh:Arc<AppShared>){
             add("BUTTON","Перевірити API",41,16,492,162,WS_TABSTOP);
             add("BUTTON","Скасувати",42,300,492,125,WS_TABSTOP);
             add("BUTTON","Зберегти",40,436,492,145,WS_TABSTOP);
+        }
+        h
+}
+pub fn open(sh:Arc<AppShared>){
+    if sh.voice.is_recording()||sh.dl_busy.load(Ordering::Acquire){set_status(&sh,Some("Заверш поточну операцію".into()),3);return}
+    if sh.editing.swap(true,Ordering::AcqRel){return}
+    if sh.suspended.swap(true,Ordering::AcqRel){sh.editing.store(false,Ordering::Release);return}
+    let _=sh.tx.send(InputEvent::ResetHistory);
+    thread::spawn(move||unsafe{
+        let c=sh.cfg.lock().unwrap_or_else(|e|e.into_inner()).clone();
+        let h=build_window(c);
+        if h!=0{
             ShowWindow(h,SW_SHOW);
             let mut m:MSG=std::mem::zeroed();
             while GetMessageW(&mut m,0,0,0)>0{if IsDialogMessageW(h,&m)==0{TranslateMessage(&m);DispatchMessageW(&m);}}
         }
         sh.mods_down.store(0,Ordering::Release);
+        sh.editing.store(false,Ordering::Release);
         sh.suspended.store(false,Ordering::Release);
     });
 }
 #[test] fn model_names(){assert!(model("gemini-3.5-flash-lite"));assert!(!model("../bad?x"));}
+
+#[test]
+fn native_dialog_roundtrip(){
+    unsafe{
+        let h=build_window(Config::default());
+        assert_ne!(h,0);
+        for id in (11..=22).chain(31..=34).chain(40..=42){assert_ne!(GetDlgItem(h,id),0,"field {id}");}
+        for id in [11,13]{assert_ne!(GetWindowLongW(GetDlgItem(h,id),GWL_STYLE)&32,0);}
+        let c=values(h,Config::default()).unwrap();
+        assert_eq!(c.min_prefix,2);
+        assert!(c.learn_enabled && c.corrections && !c.offline);
+        SetWindowTextW(GetDlgItem(h,15),wide("4").as_ptr());
+        assert!(values(h,c).is_err());
+        DestroyWindow(h);
+    }
+}
