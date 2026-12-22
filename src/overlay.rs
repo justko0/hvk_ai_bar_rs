@@ -463,6 +463,8 @@ impl WorkerState {
                 self.clear_prefix(true);
             }
             InputEvent::ToggleLearn => {
+                self.clear_prefix(true);
+                self.shared.ai.clear_cache();
                 self.cfg.learn_enabled = !self.cfg.learn_enabled;
                 if let Ok(mut c) = self.shared.cfg.lock() {
                     c.learn_enabled = self.cfg.learn_enabled;
@@ -540,6 +542,11 @@ impl WorkerState {
                     return true;
                 }
                 let typed = std::mem::take(&mut self.prefix);
+                if self.cfg.learn_enabled && !typed.is_empty() && typed == chosen {
+                    if let Some(pred) = self.pred.as_mut() {
+                        pred.confirm_spelling(&typed);
+                    }
+                }
                 for part in chosen.split_whitespace() {
                     let tok = clean_token(part);
                     if !tok.is_empty() {

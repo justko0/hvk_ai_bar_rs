@@ -378,6 +378,13 @@ impl SwiftPredictor {
         tok == BOS || self.freq[0].contains_key(tok) || self.freq[1].contains_key(tok)
     }
 
+    pub fn confirm_spelling(&mut self, word: &str) {
+        let w = clean_token(word);
+        if valid_len(&w) && !self.is_known(&w) {
+            self.pending.insert(w, 1);
+        }
+    }
+
     pub fn learn(&mut self, word: &str, history: &[String]) {
         let w = clean_token(word);
         if !valid_len(&w) {
@@ -752,6 +759,12 @@ impl SwiftPredictor {
                 results.push(self.fmt(&w, is_cap));
             }
         }
+        if limit >= 2 && (3..=35).contains(&p_chars.len()) && !self.is_known(&p)
+            && !results.iter().any(|s| clean_token(s) == p)
+        {
+            results.insert(1.min(results.len()), prefix.to_string());
+            results.truncate(limit);
+        }
         results
     }
 }
@@ -777,6 +790,14 @@ mod tests {
         let path = file.to_str().unwrap();
         for first in [true, false] {
             let mut p = SwiftPredictor::new(path, "");
+            if first {
+                let choices = p.get_prefix_matches("зумокіт", &[], 3, false);
+                assert!(choices.iter().any(|w| w == "зумокіт"));
+                assert!(!p.is_known("зумокіт"));
+                p.confirm_spelling("зумокіт");
+                p.learn("зумокіт", &[]);
+            }
+            assert!(p.is_known("зумокіт"));
             for (prefix, word) in [("пр","привіт"),("ма","магазин"),("he","hello")] {
                 if first {
                     for _ in 0..3 { p.learn(word, &[]); }
