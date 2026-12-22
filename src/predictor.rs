@@ -1,4 +1,3 @@
-use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -57,6 +56,7 @@ pub struct SwiftPredictor {
     ngrams: HashMap<String, HashMap<String, i64>>,
     ngram_tot: HashMap<String, i64>,
     pending: HashMap<String, u8>,
+    uses: HashMap<String, i64>,
     db_tx: Sender<DbOp>,
     writer: Option<JoinHandle<()>>,
 }
@@ -84,6 +84,7 @@ impl SwiftPredictor {
             ngrams: HashMap::new(),
             ngram_tot: HashMap::new(),
             pending: HashMap::new(),
+            uses: HashMap::new(),
             db_tx,
             writer: Some(writer),
         };
@@ -268,7 +269,13 @@ impl SwiftPredictor {
                     for row in rows.flatten() {
                         let w = clean_token(&row.0);
                         if valid_len(&w) {
-                            self.set_word(detect_lang(&w), &w, row.1, true, false);
+                            let lang = detect_lang(&w);
+                            let count = match self.freq[lang.idx()].get(&w) {
+                                Some(base) => row.1.saturating_sub(*base) / LEARN_BOOST,
+                                None => 2 + row.1.saturating_sub(LEARN_NEW_FREQ) / LEARN_BOOST,
+                            };
+                            self.uses.insert(w.clone(), count.max(1));
+                            self.set_word(lang, &w, row.1, true, false);
                         }
                     }
                 }
@@ -375,10 +382,12 @@ impl SwiftPredictor {
                     return;
                 }
                 self.pending.remove(&w);
+                self.uses.insert(w.clone(), 1);
                 LEARN_NEW_FREQ
             }
             Some(cur) => cur + LEARN_BOOST,
         };
+        *self.uses.entry(w.clone()).or_default() += 1;
         self.set_word(lang, &w, new_f, false, true);
         let _ = self.db_tx.send(DbOp::Word(w.clone(), new_f));
 
@@ -550,7 +559,7 @@ impl SwiftPredictor {
         cap_start: bool,
     ) -> Vec<String> {
         let p = clean_token(prefix);
-        if p.is_empty() {
+        if p.is_empty() || limit == 0 {
             return Vec::new();
         }
         let is_cap = cap_start
@@ -592,14 +601,25 @@ impl SwiftPredictor {
 
         let freq = &self.freq[li];
         let score_of = |w: &str| -> f64 {
-            *freq.get(w).unwrap_or(&0) as f64 + 20_000.0 * *dist.get(w).unwrap_or(&0.0)
+            let base = *freq.get(w).unwrap_or(&0) as f64;
+            let context = *dist.get(w).unwrap_or(&0.0);
+            if p_chars.len() >= 2 {
+                let repeats = (self.uses.get(w).copied().unwrap_or(0) - 1).clamp(0, 20);
+                base.min(5000.0) + 2800.0 * repeats as f64 + 4000.0 * context
+            } else {
+                base + 20_000.0 * context
+            }
         };
-        pool.sort_by(|a, b| {
-            score_of(b)
-                .partial_cmp(&score_of(a))
-                .unwrap_or(Ordering::Equal)
-        });
-        pool.truncate(limit);
+        let mut ranked: Vec<_> = pool.drain(..).map(|w| (score_of(&w), w)).collect();
+        let compare = |a: &(f64, String), b: &(f64, String)| {
+            b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+        };
+        if ranked.len() > limit {
+            ranked.select_nth_unstable_by(limit, compare);
+            ranked.truncate(limit);
+        }
+        ranked.sort_by(compare);
+        pool.extend(ranked.into_iter().map(|(_, w)| w));
 
         let mut seen: HashSet<String> = pool.iter().cloned().collect();
         let mut results: Vec<String> = pool.into_iter().map(|w| self.fmt(&w, is_cap)).collect();
@@ -654,5 +674,33 @@ impl Drop for SwiftPredictor {
         if let Some(h) = self.writer.take() {
             let _ = h.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn frequent_words_from_two_letters() {
+        let dir = std::env::temp_dir().join(format!("hvk-test-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("test.dic");
+        fs::write(&file, "просто\t5000\nпривіт\t10\nмало\t5000\nмагазин\t10\n").unwrap();
+        let path = file.to_str().unwrap();
+        for first in [true, false] {
+            let mut p = SwiftPredictor::new(path, "");
+            for (prefix, word) in [("пр","привіт"),("ма","магазин"),("he","hello")] {
+                if first {
+                    for _ in 0..3 { p.learn(word, &[]); }
+                }
+                assert_eq!(p.get_prefix_matches(prefix, &[], 1, false), vec![word]);
+                assert_eq!(p.get_prefix_matches(prefix, &[], 1, true), vec![cap_first(word)]);
+            }
+            assert!(p.get_prefix_matches("pr", &[], 3, false).iter().all(|w| w != "привіт"));
+        }
+        for name in ["test.dic", "hvk_context_memory.db"] {
+            fs::remove_file(dir.join(name)).unwrap();
+        }
+        let _ = fs::remove_dir(dir);
     }
 }
