@@ -252,7 +252,7 @@ pub fn paste_text_instantly(text: &str, backspace_count: usize) {
     }
     let mut u16_buf = [0u16; 2];
     for ch in text.chars() {
-        for &unit in ch.encode_utf16(&mut u16_buf) {
+        for &unit in ch.encode_utf16(&mut u16_buf).iter() {
             events.push(unicode_input(unit, 0));
             events.push(unicode_input(unit, KEYEVENTF_KEYUP));
         }
