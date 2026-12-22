@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection};
 
-use crate::config::resolve_db_path;
-use crate::text::{cap_first, clean_token, detect_lang, is_dic_word, norm_apos, valid_len, Lang, BOS};
+use crate::config::{load_snippets, resolve_db_path_for_profile};
+use crate::text::{cap_first, clean_token, detect_lang, flip_layout, is_dic_word, norm_apos, valid_len, Lang, BOS};
 
 pub const NG_USER_INC: i64 = 5;
 pub const NG_STARTER: i64 = 8;
@@ -20,7 +20,24 @@ const BUCKET_REBUILD_COOLDOWN: Duration = Duration::from_secs(30);
 enum DbOp {
     Word(String, i64),
     Ngram(String, String, i64),
+    Choice(String, String, i64, i64, i64),
+    Ban(String),
     Stop,
+}
+
+fn now_ts() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn decay_factor(last_used: i64, now: i64) -> f64 {
+    if last_used <= 0 || now <= last_used {
+        return 1.0;
+    }
+    let days = (now - last_used) as f64 / 86400.0;
+    0.5_f64.powf(days / 90.0)
 }
 
 fn backup(c: &Connection, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -45,7 +62,9 @@ fn backup(c: &Connection, path: &Path) -> Result<(), Box<dyn std::error::Error>>
 pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS user_words (word TEXT PRIMARY KEY, freq INTEGER);
-         CREATE TABLE IF NOT EXISTS ngrams (ctx TEXT, next TEXT, freq INTEGER, PRIMARY KEY (ctx, next));",
+         CREATE TABLE IF NOT EXISTS ngrams (ctx TEXT, next TEXT, freq INTEGER, PRIMARY KEY (ctx, next));
+         CREATE TABLE IF NOT EXISTS choice_stats (ctx TEXT, word TEXT, accepted INTEGER DEFAULT 0, shown INTEGER DEFAULT 0, last_used INTEGER DEFAULT 0, PRIMARY KEY (ctx, word));
+         CREATE TABLE IF NOT EXISTS banned_words (word TEXT PRIMARY KEY);",
     )
 }
 
@@ -53,10 +72,14 @@ pub fn clear_learned_memory(db_path: &Path) -> rusqlite::Result<()> {
     if !db_path.exists() {
         return Ok(());
     }
+    let _ = fs::copy(db_path, db_path.with_extension("bak"));
     let conn = Connection::open(db_path)?;
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
     init_schema(&conn)?;
     conn.execute("DELETE FROM user_words", [])?;
     conn.execute("DELETE FROM ngrams", [])?;
+    let _ = conn.execute("DELETE FROM choice_stats", []);
+    let _ = conn.execute("DELETE FROM banned_words", []);
     let _ = conn.execute("DELETE FROM word_pairs", []);
     let _ = conn.execute("DELETE FROM word_trigrams", []);
     conn.execute_batch("VACUUM;")?;
@@ -77,13 +100,24 @@ pub struct SwiftPredictor {
     pending: HashMap<String, u8>,
     uses: HashMap<String, i64>,
     everyday: [HashSet<String>; 2],
+    choice_stats: HashMap<String, HashMap<String, (i64, i64, i64)>>,
+    choice_dirty: HashSet<(String, String)>,
+    last_choice_flush: Instant,
+    banned: HashSet<String>,
+    snippets: HashMap<String, String>,
+    shown_total: u64,
+    accepted_total: u64,
     db_tx: Sender<DbOp>,
     writer: Option<JoinHandle<()>>,
 }
 
 impl SwiftPredictor {
     pub fn new(ua_dict_path: &str, en_dict_path: &str) -> Self {
-        let db_path = resolve_db_path(ua_dict_path, en_dict_path);
+        Self::new_with_profile(ua_dict_path, en_dict_path, "personal")
+    }
+
+    pub fn new_with_profile(ua_dict_path: &str, en_dict_path: &str, profile: &str) -> Self {
+        let db_path = resolve_db_path_for_profile(ua_dict_path, en_dict_path, profile);
         let storage_dir = db_path
             .parent()
             .map(|p| p.to_path_buf())
@@ -106,6 +140,13 @@ impl SwiftPredictor {
             pending: HashMap::new(),
             uses: HashMap::new(),
             everyday: [HashSet::new(), HashSet::new()],
+            choice_stats: HashMap::new(),
+            choice_dirty: HashSet::new(),
+            last_choice_flush: Instant::now(),
+            banned: HashSet::new(),
+            snippets: load_snippets().into_iter().collect(),
+            shown_total: 0,
+            accepted_total: 0,
             db_tx,
             writer: Some(writer),
         };
@@ -115,6 +156,7 @@ impl SwiftPredictor {
 
     fn writer_loop(db_path: PathBuf, rx: mpsc::Receiver<DbOp>) {
         let mut batch = Vec::new();
+        let mut conn_opt: Option<Connection> = None;
         let mut done = false;
         while !done {
             if batch.is_empty() { match rx.recv() {
@@ -128,26 +170,38 @@ impl SwiftPredictor {
                     Ok(op) => batch.push(op),
                 }
             }
-            let save = || -> rusqlite::Result<()> {
-                let mut c = Connection::open(&db_path)?;
-                c.busy_timeout(Duration::from_secs(2))?;
-                init_schema(&c)?;
+            let save = |conn_opt: &mut Option<Connection>| -> rusqlite::Result<()> {
+                if conn_opt.is_none() {
+                    let c = Connection::open(&db_path)?;
+                    c.busy_timeout(Duration::from_secs(2))?;
+                    let _ = c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
+                    init_schema(&c)?;
+                    *conn_opt = Some(c);
+                }
+                let c = conn_opt.as_mut().unwrap();
                 let tx = c.transaction()?;
                 for op in &batch {
                     match op {
                         DbOp::Word(w,f) => { tx.execute("INSERT OR REPLACE INTO user_words(word,freq) VALUES (?1,?2)",params![w,f])?; }
                         DbOp::Ngram(k,w,f) => { tx.execute("INSERT OR REPLACE INTO ngrams(ctx,next,freq) VALUES (?1,?2,?3)",params![k,w,f])?; }
+                        DbOp::Choice(ctx,w,acc,sh,ts) => { tx.execute("INSERT OR REPLACE INTO choice_stats(ctx,word,accepted,shown,last_used) VALUES (?1,?2,?3,?4,?5)",params![ctx,w,acc,sh,ts])?; }
+                        DbOp::Ban(w) => {
+                            let _ = tx.execute("INSERT OR IGNORE INTO banned_words(word) VALUES (?1)", params![w]);
+                            let _ = tx.execute("DELETE FROM user_words WHERE word=?1", params![w]);
+                            let _ = tx.execute("DELETE FROM ngrams WHERE next=?1", params![w]);
+                            let _ = tx.execute("DELETE FROM choice_stats WHERE word=?1", params![w]);
+                        }
                         DbOp::Stop => {}
                     }
                 }
                 tx.commit()
             };
-            if save().is_ok() || save().is_ok() {
+            if save(&mut conn_opt).is_ok() || { conn_opt = None; save(&mut conn_opt).is_ok() } {
                 batch.clear();
             } else {
                 let _ = fs::write(db_path.with_extension("write-error.log"),"SQLite write failed. Check disk space and permissions.");
                 thread::sleep(Duration::from_millis(500));
-                if done || batch.len() >= 100 { if save().is_err() { break; } batch.clear(); }
+                if done || batch.len() >= 100 { conn_opt = None; if save(&mut conn_opt).is_err() { break; } batch.clear(); }
             }
         }
     }
@@ -290,6 +344,33 @@ impl SwiftPredictor {
                     }
                 }
             }
+            if let Ok(mut stmt) = conn.prepare("SELECT word FROM banned_words") {
+                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                    for w in rows.flatten() {
+                        self.banned.insert(w.clone());
+                        for li in 0..2 {
+                            self.freq[li].remove(&w);
+                        }
+                    }
+                }
+            }
+            if let Ok(mut stmt) = conn.prepare("SELECT ctx, word, accepted, shown, last_used FROM choice_stats") {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                }) {
+                    for (ctx, word, acc, sh, ts) in rows.flatten() {
+                        self.accepted_total = self.accepted_total.saturating_add(acc.max(0) as u64);
+                        self.shown_total = self.shown_total.saturating_add(sh.max(0) as u64);
+                        self.choice_stats.entry(ctx).or_default().insert(word, (acc, sh, ts));
+                    }
+                }
+            }
             if let Ok(mut stmt) = conn.prepare("SELECT ctx, next, freq FROM ngrams") {
                 if let Ok(rows) = stmt.query_map([], |r| {
                     Ok((
@@ -369,6 +450,98 @@ impl SwiftPredictor {
         tok == BOS || self.freq[0].contains_key(tok) || self.freq[1].contains_key(tok)
     }
 
+    pub fn accuracy_stats(&self) -> (u64, u64) {
+        (self.accepted_total, self.shown_total)
+    }
+
+    pub fn flush_choices(&mut self) {
+        if self.choice_dirty.is_empty() {
+            return;
+        }
+        for key in self.choice_dirty.drain() {
+            if let Some(&(acc, sh, last)) = self.choice_stats.get(&key.0).and_then(|m| m.get(&key.1)) {
+                let _ = self.db_tx.send(DbOp::Choice(key.0, key.1, acc, sh, last));
+            }
+        }
+        self.last_choice_flush = Instant::now();
+    }
+
+    pub fn record_shown(&mut self, ctx_key: &str, words: &[String]) {
+        let ts = now_ts();
+        for w in words {
+            let tok = clean_token(w);
+            if tok.is_empty() || self.banned.contains(&tok) {
+                continue;
+            }
+            self.shown_total = self.shown_total.saturating_add(1);
+            let entry = self
+                .choice_stats
+                .entry(ctx_key.to_string())
+                .or_default()
+                .entry(tok.clone())
+                .or_insert((0, 0, ts));
+            entry.1 += 1;
+            self.choice_dirty.insert((ctx_key.to_string(), tok));
+        }
+        if self.last_choice_flush.elapsed() >= Duration::from_secs(5) {
+            self.flush_choices();
+        }
+    }
+
+    pub fn record_choice(&mut self, ctx_key: &str, chosen: &str) {
+        let tok = clean_token(chosen);
+        if tok.is_empty() {
+            return;
+        }
+        let ts = now_ts();
+        self.accepted_total = self.accepted_total.saturating_add(1);
+        let entry = self
+            .choice_stats
+            .entry(ctx_key.to_string())
+            .or_default()
+            .entry(tok.clone())
+            .or_insert((0, 0, ts));
+        entry.0 += 1;
+        entry.2 = ts;
+        let _ = self.db_tx.send(DbOp::Choice(ctx_key.to_string(), tok, entry.0, entry.1, entry.2));
+    }
+
+    pub fn ban_word(&mut self, word: &str) {
+        let tok = clean_token(word);
+        if tok.is_empty() {
+            return;
+        }
+        self.banned.insert(tok.clone());
+        self.uses.remove(&tok);
+        for li in 0..2 {
+            self.freq[li].remove(&tok);
+            self.sorted_words[li].retain(|w| w != &tok);
+            if let Some(ch) = tok.chars().next() {
+                self.bucket_dirty.insert((li, ch));
+            }
+        }
+        for m in self.choice_stats.values_mut() {
+            m.remove(&tok);
+        }
+        self.choice_stats.retain(|_, m| !m.is_empty());
+        self.choice_dirty.retain(|(_, w)| w != &tok);
+        for (ctx, d) in self.ngrams.iter_mut() {
+            if let Some(removed_freq) = d.remove(&tok) {
+                if let Some(tot) = self.ngram_tot.get_mut(ctx) {
+                    *tot = (*tot - removed_freq).max(0);
+                }
+            }
+        }
+        self.ngrams.retain(|ctx, d| {
+            let keep = !d.is_empty();
+            if !keep {
+                self.ngram_tot.remove(ctx);
+            }
+            keep
+        });
+        let _ = self.db_tx.send(DbOp::Ban(tok));
+    }
+
     pub fn confirm_spelling(&mut self, word: &str) {
         let w = clean_token(word);
         if valid_len(&w) && !self.is_known(&w) {
@@ -378,7 +551,7 @@ impl SwiftPredictor {
 
     pub fn learn(&mut self, word: &str, history: &[String]) {
         let w = clean_token(word);
-        if !valid_len(&w) {
+        if !valid_len(&w) || self.banned.contains(&w) {
             return;
         }
         let lang = detect_lang(&w);
@@ -481,7 +654,8 @@ impl SwiftPredictor {
             let personal = format!("@{key}");
             if let Some(d) = self.ngrams.get(&personal) {
                 if let Some((word, &count)) = d.iter().max_by_key(|kv| kv.1) {
-                    if count >= 2 && count as f64 >= 0.6 * self.ngram_tot[&personal] as f64 {
+                    let p_total = self.ngram_tot.get(&personal).copied().unwrap_or(1).max(1) as f64;
+                    if count >= 2 && count as f64 >= 0.6 * p_total {
                         extra.push(word.clone());
                         chain.push(word.clone());
                         continue;
@@ -516,7 +690,7 @@ impl SwiftPredictor {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         for (w, _) in ranked {
-            if !seen.insert(w.clone()) {
+            if self.banned.contains(&w) || !seen.insert(w.clone()) {
                 continue;
             }
             let mut parts = vec![self.fmt(&w, false)];
@@ -646,16 +820,20 @@ impl SwiftPredictor {
         let p_chars: Vec<char> = p.chars().collect();
         let first_ch = p_chars[0];
 
-        let mut pool: Vec<String> = if p_chars.len() == 1 {
-            let mut v: Vec<String> = self.bucket(lang, first_ch).iter().take(250).cloned().collect();
-            let seen_pool: HashSet<String> = v.iter().cloned().collect();
+        if p_chars.len() == 1 {
+            let _ = self.bucket(lang, first_ch);
+        }
+        let pool: Vec<&str> = if p_chars.len() == 1 {
+            let bucket = self.bucket_cache.get(&(li, first_ch)).map(Vec::as_slice).unwrap_or(&[]);
+            let mut v: Vec<&str> = bucket.iter().take(250).map(String::as_str).collect();
+            let seen_pool: HashSet<&str> = v.iter().copied().collect();
             for w in dist.keys() {
                 if w != BOS
-                    && !seen_pool.contains(w)
+                    && !seen_pool.contains(w.as_str())
                     && w.starts_with(first_ch)
                     && self.freq[li].contains_key(w)
                 {
-                    v.push(w.clone());
+                    v.push(w.as_str());
                 }
             }
             v
@@ -664,28 +842,40 @@ impl SwiftPredictor {
             let lo = words.partition_point(|w| w.as_str() < p.as_str());
             let hi_key = format!("{p}\u{10FFFF}");
             let hi = lo + words[lo..].partition_point(|w| w.as_str() < hi_key.as_str());
-            words[lo..hi].to_vec()
+            words[lo..hi].iter().map(String::as_str).collect()
         };
 
         let freq = &self.freq[li];
+        let now = now_ts();
+        let choice_stats = &self.choice_stats;
         let score_of = |w: &str| -> f64 {
             let base = *freq.get(w).unwrap_or(&0) as f64;
             let context = *dist.get(w).unwrap_or(&0.0);
+            let mut choice_bonus = 0.0;
+            if let Some(&(acc, sh, last)) = choice_stats.get(p.as_str()).and_then(|m| m.get(w)) {
+                let dec = decay_factor(last, now);
+                if acc > 0 {
+                    choice_bonus += 18_000.0 * (acc as f64 / (sh.max(1) as f64 + 1.0)) * dec;
+                } else if sh >= 3 {
+                    choice_bonus -= 400.0;
+                }
+            }
             if p_chars.len() >= 2 {
                 let repeats = (self.uses.get(w).copied().unwrap_or(0) - 1).clamp(0, 20);
                 base.min(5000.0) + 2800.0 * repeats as f64 + 4000.0 * context
+                    + choice_bonus
                     + if context >= 2.0 { 65000.0 } else { 0.0 }
             } else {
-                base + 20_000.0 * context
+                base + 20_000.0 * context + choice_bonus
             }
         };
         let core = &self.everyday[li];
-        let short = p_chars.len() <= 3 && !core.is_empty() && pool.iter().any(|w|
+        let short = p_chars.len() <= 3 && !core.is_empty() && pool.iter().any(|&w|
             core.contains(w) || self.uses.contains_key(w) || dist.contains_key(w));
-        let mut ranked: Vec<_> = pool.drain(..)
-            .filter(|w| !short || core.contains(w) || self.uses.contains_key(w)
-                || dist.contains_key(w) || w == &p)
-            .map(|w| (score_of(&w), w)).collect();
+        let mut ranked: Vec<(f64, String)> = pool.into_iter()
+            .filter(|&w| !short || core.contains(w) || self.uses.contains_key(w)
+                || dist.contains_key(w) || w == p.as_str())
+            .map(|w| (score_of(w), w.to_string())).collect();
         let compare = |a: &(f64, String), b: &(f64, String)| {
             b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
         };
@@ -705,18 +895,17 @@ impl SwiftPredictor {
                 ranked.truncate(limit);
             }
         }
-        pool.extend(ranked.into_iter().map(|(_, w)| w));
-
-        let mut seen: HashSet<String> = pool.iter().cloned().collect();
-        let mut results: Vec<String> = pool.into_iter().map(|w| self.fmt(&w, is_cap)).collect();
+        let mut seen: HashSet<String> = ranked.iter().map(|(_, w)| w.clone()).collect();
+        let mut results: Vec<String> = ranked.into_iter().map(|(_, w)| self.fmt(&w, is_cap)).collect();
 
         if results.len() < limit && (4..=36).contains(&p_chars.len()) {
             let max_d = if p_chars.len() <= 4 { 1 } else { 2 };
             let lp = p_chars.len();
-            let candidates: Vec<String> = self.bucket(lang, first_ch).to_vec();
+            let _ = self.bucket(lang, first_ch);
+            let candidates = self.bucket_cache.get(&(li, first_ch)).map(Vec::as_slice).unwrap_or(&[]);
             let mut fuzzy: Vec<(f32, f64, String)> = Vec::new();
-            for w in candidates {
-                if seen.contains(&w) {
+            for w in candidates.iter().take(1500) {
+                if seen.contains(w.as_str()) {
                     continue;
                 }
                 let wc: Vec<char> = w.chars().collect();
@@ -732,9 +921,9 @@ impl SwiftPredictor {
                     d_opt = Some(1.5);
                 }
                 if let Some(d) = d_opt {
-                    let sc = *self.freq[li].get(&w).unwrap_or(&0) as f64
-                        + 20_000.0 * *dist.get(&w).unwrap_or(&0.0);
-                    fuzzy.push((d, -sc, w));
+                    let sc = *self.freq[li].get(w.as_str()).unwrap_or(&0) as f64
+                        + 20_000.0 * *dist.get(w.as_str()).unwrap_or(&0.0);
+                    fuzzy.push((d, -sc, w.clone()));
                 }
             }
             fuzzy.sort_by(|a, b| {
@@ -756,15 +945,34 @@ impl SwiftPredictor {
             results.insert(1.min(results.len()), prefix.to_string());
             results.truncate(limit);
         }
+        if results.is_empty() && p_chars.len() >= 2 {
+            let flipped = flip_layout(&p);
+            if flipped != p && !flipped.is_empty() && detect_lang(&flipped) != lang {
+                let alt = self.get_prefix_matches(&flipped, context_words, limit, cap_start);
+                if !alt.is_empty() {
+                    return alt;
+                }
+            }
+        }
+        if let Some(snip) = self.snippets.get(&p) {
+            if !results.iter().any(|r| r == snip) {
+                results.insert(0, snip.clone());
+                results.truncate(limit);
+            }
+        }
         results
     }
 }
 
 impl Drop for SwiftPredictor {
     fn drop(&mut self) {
+        self.flush_choices();
         let _ = self.db_tx.send(DbOp::Stop);
         if let Some(h) = self.writer.take() {
             let _ = h.join();
+        }
+        if let Ok(conn) = Connection::open(&self.db_path) {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
         }
     }
 }

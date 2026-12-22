@@ -18,12 +18,15 @@ pub struct Config {
     pub gemini_enabled: bool,
     pub gemini_api_key: String,
     pub gemini_model: String,
+    pub groq_api_key: String,
+    pub groq_model: String,
     pub ua_dict_path: String,
     pub en_dict_path: String,
     pub bar_height: i32,
     pub num_suggestions: usize,
     pub learn_enabled: bool,
     pub smart_punct: bool,
+    pub profile: String,
 }
 
 impl Default for Config {
@@ -32,12 +35,15 @@ impl Default for Config {
             gemini_enabled: false,
             gemini_api_key: String::new(),
             gemini_model: "gemini-2.5-flash".to_string(),
+            groq_api_key: String::new(),
+            groq_model: "whisper-large-v3-turbo".to_string(),
             ua_dict_path: String::new(),
             en_dict_path: String::new(),
             bar_height: 38,
             num_suggestions: 3,
             learn_enabled: true,
             smart_punct: true,
+            profile: "personal".to_string(),
         }
     }
 }
@@ -107,6 +113,8 @@ pub fn load_config() -> Config {
             "gemini_enabled" => cfg.gemini_enabled = val == "1",
             "gemini_api_key" => cfg.gemini_api_key = val.to_string(),
             "gemini_model" if !val.is_empty() => cfg.gemini_model = val.to_string(),
+            "groq_api_key" => cfg.groq_api_key = val.to_string(),
+            "groq_model" if !val.is_empty() => cfg.groq_model = val.to_string(),
             "ua_dict_path" => cfg.ua_dict_path = val.to_string(),
             "en_dict_path" => cfg.en_dict_path = val.to_string(),
             "bar_height" => {
@@ -121,6 +129,7 @@ pub fn load_config() -> Config {
             }
             "learn_enabled" => cfg.learn_enabled = val != "0",
             "smart_punct" => cfg.smart_punct = val != "0",
+            "profile" if !val.is_empty() => cfg.profile = val.to_ascii_lowercase(),
             _ => {}
         }
     }
@@ -133,21 +142,26 @@ pub fn save_config(cfg: &Config) -> std::io::Result<()> {
 gemini_enabled = {}\n\
 gemini_api_key = {}\n\
 gemini_model = {}\n\
+groq_api_key = {}\n\
+groq_model = {}\n\
 ua_dict_path = {}\n\
 en_dict_path = {}\n\
 bar_height = {}\n\
 num_suggestions = {}\n\
 learn_enabled = {}\n\
-smart_punct = {}\n",
+smart_punct = {}\nprofile = {}\n",
         u8::from(cfg.gemini_enabled),
         cfg.gemini_api_key,
         cfg.gemini_model,
+        cfg.groq_api_key,
+        cfg.groq_model,
         cfg.ua_dict_path,
         cfg.en_dict_path,
         cfg.bar_height,
         cfg.num_suggestions.clamp(3, 5),
         if cfg.learn_enabled { 1 } else { 0 },
         if cfg.smart_punct { 1 } else { 0 },
+        cfg.profile,
     );
     fs::write(config_path(), content)
 }
@@ -210,4 +224,39 @@ pub fn set_autostart(enable: bool) {
         }
         RegCloseKey(hkey);
     }
+}
+
+pub fn resolve_db_path_for_profile(ua_dict_path: &str, en_dict_path: &str, profile: &str) -> PathBuf {
+    let base = resolve_db_path(ua_dict_path, en_dict_path);
+    let clean: String = profile
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if clean.is_empty() || clean == "personal" {
+        return base;
+    }
+    let dir = base.parent().map(|p| p.to_path_buf()).unwrap_or_else(base_dir);
+    dir.join(format!("hvk_context_memory_{clean}.db"))
+}
+
+pub fn load_snippets() -> Vec<(String, String)> {
+    let path = base_dir().join("snippets.txt");
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let s = line.trim();
+        if s.is_empty() || s.starts_with('#') || s.starts_with(';') {
+            continue;
+        }
+        if let Some((k, v)) = s.split_once('=') {
+            let key = k.trim().to_lowercase();
+            let val = v.trim().to_string();
+            if !key.is_empty() && !val.is_empty() {
+                out.push((key, val));
+            }
+        }
+    }
+    out
 }

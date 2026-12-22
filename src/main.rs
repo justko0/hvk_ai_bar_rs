@@ -6,6 +6,7 @@ mod dict_dl;
 mod overlay;
 mod predictor;
 mod text;
+mod voice;
 mod win_hvk;
 
 use std::fs;
@@ -60,7 +61,7 @@ fn main() {
         }
     }
 
-    let pred = predictor::SwiftPredictor::new(&cfg.ua_dict_path, &cfg.en_dict_path);
+    let pred = predictor::SwiftPredictor::new_with_profile(&cfg.ua_dict_path, &cfg.en_dict_path, &cfg.profile);
     if let Err(err) = overlay::run(cfg, pred) {
         show_error(&format!("Помилка запуску HVK AI Bar:\n{err}"));
     }

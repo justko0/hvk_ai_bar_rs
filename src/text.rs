@@ -169,3 +169,22 @@ pub fn is_sent_end(c: char) -> bool {
 pub fn is_mid_punct(c: char) -> bool {
     matches!(c, ',' | ';' | ':')
 }
+
+pub fn flip_layout(s: &str) -> String {
+    const EN: &str = "qwertyuiop[]asdfghjkl;'zxcvbnm,./`";
+    const UK: &str = "йцукенгшщзхїфівапролджєячсмитьбю.'";
+    let en_chars: Vec<char> = EN.chars().collect();
+    let uk_chars: Vec<char> = UK.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    for raw in s.chars() {
+        let c = raw.to_lowercase().next().unwrap_or(raw);
+        if let Some(i) = en_chars.iter().position(|&x| x == c) {
+            out.push(uk_chars[i]);
+        } else if let Some(i) = uk_chars.iter().position(|&x| x == c) {
+            out.push(en_chars[i]);
+        } else {
+            out.push(raw);
+        }
+    }
+    out
+}

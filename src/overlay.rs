@@ -34,9 +34,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, UnhookWindowsHookEx, CS_HREDRAW, CS_VREDRAW, HHOOK, HWND_TOPMOST, IDC_ARROW,
     IDC_HAND, IDYES, KBDLLHOOKSTRUCT, MB_ICONQUESTION, MB_YESNO, MF_CHECKED, MF_SEPARATOR,
     MF_STRING, MF_UNCHECKED, MSG, MSLLHOOKSTRUCT, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
-    SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN, WH_KEYBOARD_LL,
+    SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_TOPALIGN, WH_KEYBOARD_LL,
     WH_MOUSE_LL, WM_APP, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_MOUSEMOVE, WM_NULL, WM_PAINT, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    WM_MOUSEMOVE, WM_NULL, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
     WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -45,6 +45,7 @@ use crate::config::{self, Config};
 use crate::dict_dl;
 use crate::predictor::{self, SwiftPredictor};
 use crate::text::{cap_first, clean_token, is_mid_punct, is_sent_end, is_word_char, Lang, BOS};
+use crate::voice::VoiceRecorder;
 use crate::win_hvk::{
     self, extract_char_from_vk, find_hvk_window, get_active_language, get_window_rect,
     paste_text_instantly, wide, WinRect, INJECT_MAGIC,
@@ -100,6 +101,9 @@ const IMPORT: u32 = 1012;
 const CHAT: u32 = 1013;
 const FOLDER: u32 = 1014;
 const GEMINI: u32 = 1015;
+const MENU_PROFILE: u32 = 1016;
+const MENU_STATS: u32 = 1017;
+const MENU_BAN_WORD: u32 = 1018;
 
 fn transfer_memory(db: &std::path::Path, dir: &std::path::Path, action: u32)
     -> Result<String, Box<dyn std::error::Error>> {
@@ -216,6 +220,9 @@ enum InputEvent {
     Shortcut,
     ResetHistory,
     ClickSuggestion(usize),
+    BanWord(String),
+    ToggleProfile,
+    ShowStats(Sender<(u64, u64)>),
     ToggleLearn,
     SetSmartPunct(bool),
     ToggleGemini,
@@ -229,6 +236,7 @@ enum InputEvent {
 enum Hit {
     None,
     Sug(usize),
+    Mic,
     Learn,
     Settings,
     Close,
@@ -239,6 +247,7 @@ struct UiSnapshot {
     ai_set: HashSet<String>,
     num_suggestions: usize,
     learning: bool,
+    recording: bool,
     lang: Lang,
     status: Option<(String, Instant)>,
 }
@@ -247,6 +256,7 @@ struct AppShared {
     ui: Mutex<UiSnapshot>,
     cfg: Mutex<Config>,
     ai: Arc<AiClient>,
+    voice: Arc<VoiceRecorder>,
     ai_req_id: Arc<AtomicU64>,
     tx: Sender<InputEvent>,
     bar_hwnd: AtomicIsize,
@@ -264,6 +274,92 @@ struct AppShared {
 
 static SHARED: OnceLock<Arc<AppShared>> = OnceLock::new();
 
+struct GdiCache {
+    mem_dc: isize,
+    bmp: isize,
+    old_bmp: isize,
+    w: i32,
+    h: i32,
+    dpi: u32,
+    font_main: isize,
+    font_small: isize,
+    font_emoji: isize,
+    br_bg: HBRUSH,
+    br_lang: HBRUSH,
+    br_btn: HBRUSH,
+    br_center: HBRUSH,
+    br_hover: HBRUSH,
+    br_close: HBRUSH,
+}
+
+impl GdiCache {
+    fn empty() -> Self {
+        Self {
+            mem_dc: 0, bmp: 0, old_bmp: 0, w: 0, h: 0, dpi: 0,
+            font_main: 0, font_small: 0, font_emoji: 0,
+            br_bg: 0, br_lang: 0, br_btn: 0, br_center: 0, br_hover: 0, br_close: 0,
+        }
+    }
+
+    unsafe fn release(&mut self) {
+        if self.mem_dc != 0 && self.old_bmp != 0 { SelectObject(self.mem_dc, self.old_bmp); self.old_bmp = 0; }
+        if self.bmp != 0 { DeleteObject(self.bmp); self.bmp = 0; }
+        if self.mem_dc != 0 { DeleteDC(self.mem_dc); self.mem_dc = 0; }
+        if self.font_main != 0 { DeleteObject(self.font_main); self.font_main = 0; }
+        if self.font_small != 0 { DeleteObject(self.font_small); self.font_small = 0; }
+        if self.font_emoji != 0 { DeleteObject(self.font_emoji); self.font_emoji = 0; }
+        for br in [&mut self.br_bg, &mut self.br_lang, &mut self.br_btn, &mut self.br_center, &mut self.br_hover, &mut self.br_close] {
+            if *br != 0 { DeleteObject(*br); *br = 0; }
+        }
+        self.w = 0;
+        self.h = 0;
+        self.dpi = 0;
+    }
+
+    unsafe fn ensure(&mut self, hdc: HDC, w: i32, h: i32, dpi: u32) {
+        if self.br_bg == 0 {
+            self.br_bg = CreateSolidBrush(BG_COLOR);
+            self.br_lang = CreateSolidBrush(LANG_BG);
+            self.br_btn = CreateSolidBrush(BTN_BG);
+            self.br_center = CreateSolidBrush(BTN_CENTER_BG);
+            self.br_hover = CreateSolidBrush(BTN_HOVER);
+            self.br_close = CreateSolidBrush(CLOSE_HOVER);
+        }
+        if self.dpi != dpi {
+            if self.font_main != 0 { DeleteObject(self.font_main); }
+            if self.font_small != 0 { DeleteObject(self.font_small); }
+            if self.font_emoji != 0 { DeleteObject(self.font_emoji); }
+            let scale = dpi as f32 / 96.0;
+            self.font_main = CreateFontW(
+                -(15.0 * scale).round() as i32, 0, 0, 0, FW_BOLD as i32, 0, 0, 0,
+                DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32,
+                CLEARTYPE_QUALITY as u32, (DEFAULT_PITCH | FF_SWISS) as u32, wide("Segoe UI").as_ptr(),
+            );
+            self.font_small = CreateFontW(
+                -(12.0 * scale).round() as i32, 0, 0, 0, FW_BOLD as i32, 0, 0, 0,
+                DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32,
+                CLEARTYPE_QUALITY as u32, (DEFAULT_PITCH | FF_SWISS) as u32, wide("Segoe UI").as_ptr(),
+            );
+            self.font_emoji = CreateFontW(
+                -(14.0 * scale).round() as i32, 0, 0, 0, FW_BOLD as i32, 0, 0, 0,
+                DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32,
+                CLEARTYPE_QUALITY as u32, (DEFAULT_PITCH | FF_SWISS) as u32, wide("Segoe UI Emoji").as_ptr(),
+            );
+            self.dpi = dpi;
+        }
+        if self.mem_dc == 0 || self.w != w || self.h != h {
+            if self.mem_dc != 0 && self.old_bmp != 0 { SelectObject(self.mem_dc, self.old_bmp); self.old_bmp = 0; }
+            if self.bmp != 0 { DeleteObject(self.bmp); }
+            if self.mem_dc != 0 { DeleteDC(self.mem_dc); }
+            self.mem_dc = CreateCompatibleDC(hdc);
+            self.bmp = CreateCompatibleBitmap(hdc, w, h);
+            self.old_bmp = SelectObject(self.mem_dc, self.bmp);
+            self.w = w;
+            self.h = h;
+        }
+    }
+}
+
 struct LocalUi {
     hover: Hit,
     tracking_leave: bool,
@@ -274,6 +370,7 @@ struct LocalUi {
     fg_hook: HWINEVENTHOOK,
     loc_hook: HWINEVENTHOOK,
     worker: Option<JoinHandle<()>>,
+    gdi: GdiCache,
 }
 
 static mut LOCAL_UI_PTR: *mut LocalUi = ptr::null_mut();
@@ -454,12 +551,51 @@ impl WorkerState {
                 )
             })
             .unwrap_or_default();
+        if self.cfg.learn_enabled && !matches.is_empty() {
+            let key = clean_token(&self.prefix);
+            if !key.is_empty() {
+                if let Some(pred) = self.pred.as_mut() {
+                    pred.record_shown(&key, &matches);
+                }
+            }
+        }
         publish_suggestions(&self.shared, matches, HashSet::new());
     }
 
     fn handle(&mut self, ev: InputEvent) -> bool {
         match ev {
             InputEvent::Quit => return false,
+            InputEvent::BanWord(word) => {
+                if let Some(pred) = self.pred.as_mut() {
+                    pred.ban_word(&word);
+                }
+                set_status(&self.shared, Some(format!("Видалено: {word}")), 3);
+                self.show_prefix();
+            }
+            InputEvent::ToggleProfile => {
+                let next_profile = if self.cfg.profile == "work" { "personal" } else { "work" };
+                let mut next_cfg = self.cfg.clone();
+                next_cfg.profile = next_profile.to_string();
+                let _ = config::save_config(&next_cfg);
+                if let Ok(mut c) = self.shared.cfg.lock() {
+                    *c = next_cfg.clone();
+                }
+                self.pred = None;
+                self.pred = Some(SwiftPredictor::new_with_profile(
+                    &next_cfg.ua_dict_path,
+                    &next_cfg.en_dict_path,
+                    &next_cfg.profile,
+                ));
+                self.cfg = next_cfg;
+                self.shared.ai.clear_cache();
+                self.clear_prefix(true);
+                let label = if self.cfg.profile == "work" { "Профіль: Робочий" } else { "Профіль: Особистий" };
+                set_status(&self.shared, Some(label.into()), 4);
+            }
+            InputEvent::ShowStats(tx) => {
+                let stats = self.pred.as_ref().map(|p| p.accuracy_stats()).unwrap_or((0, 0));
+                let _ = tx.send(stats);
+            }
             InputEvent::Shortcut | InputEvent::Nav => {
                 self.clear_prefix(false);
             }
@@ -527,7 +663,7 @@ impl WorkerState {
                 let path = old.db_path.clone();
                 drop(old);
                 let result = transfer_memory(&path, &config::base_dir(), action);
-                self.pred = Some(SwiftPredictor::new(&self.cfg.ua_dict_path, &self.cfg.en_dict_path));
+                self.pred = Some(SwiftPredictor::new_with_profile(&self.cfg.ua_dict_path, &self.cfg.en_dict_path, &self.cfg.profile));
                 self.shared.ai.clear_cache();
                 self.clear_prefix(true);
                 set_status(&self.shared, Some(result.unwrap_or_else(|e| format!("Помилка: {e}"))), 10);
@@ -538,14 +674,14 @@ impl WorkerState {
                     .as_ref()
                     .map(|p| p.db_path.clone())
                     .unwrap_or_else(|| {
-                        config::resolve_db_path(&self.cfg.ua_dict_path, &self.cfg.en_dict_path)
+                        config::resolve_db_path_for_profile(&self.cfg.ua_dict_path, &self.cfg.en_dict_path, &self.cfg.profile)
                     });
                 let ua = self.cfg.ua_dict_path.clone();
                 let en = self.cfg.en_dict_path.clone();
                 // Drop старого SwiftPredictor гарантовано завершує writer-потік і закриває SQLite перед VACUUM
                 self.pred = None;
                 let res = predictor::clear_learned_memory(&db_path).map_err(|e| e.to_string());
-                self.pred = Some(SwiftPredictor::new(&ua, &en));
+                self.pred = Some(SwiftPredictor::new_with_profile(&ua, &en, &self.cfg.profile));
                 self.shared.ai.clear_cache();
                 self.clear_prefix(true);
                 let _ = done_tx.send(res);
@@ -562,6 +698,11 @@ impl WorkerState {
                     return true;
                 }
                 let typed = std::mem::take(&mut self.prefix);
+                if self.cfg.learn_enabled && !typed.is_empty() {
+                    if let Some(pred) = self.pred.as_mut() {
+                        pred.record_choice(&clean_token(&typed), &chosen);
+                    }
+                }
                 if self.cfg.learn_enabled && !typed.is_empty() && typed == chosen {
                     if let Some(pred) = self.pred.as_mut() {
                         pred.confirm_spelling(&typed);
@@ -791,6 +932,7 @@ unsafe extern "system" fn win_event_proc(
 struct Layout {
     lang: RECT,
     sugs: Vec<RECT>,
+    mic: RECT,
     learn: RECT,
     settings: RECT,
     close: RECT,
@@ -824,8 +966,14 @@ fn compute_layout(w: i32, h: i32, num_sugs: usize, scale: f32) -> Layout {
         right: settings.left - pad,
         bottom: h - py,
     };
+    let mic = RECT {
+        left: learn.left - pad - btn_w,
+        top: py,
+        right: learn.left - pad,
+        bottom: h - py,
+    };
     let area_l = lang.right + pad;
-    let area_r = learn.left - pad;
+    let area_r = mic.left - pad;
     let avail = (area_r - area_l).max(0);
     let mut sugs = Vec::with_capacity(num_sugs);
     if num_sugs > 0 && avail > 0 {
@@ -846,6 +994,7 @@ fn compute_layout(w: i32, h: i32, num_sugs: usize, scale: f32) -> Layout {
     Layout {
         lang,
         sugs,
+        mic,
         learn,
         settings,
         close,
@@ -866,18 +1015,15 @@ fn hit_test(layout: &Layout, x: i32, y: i32) -> Hit {
     if in_rect(&layout.learn, x, y) {
         return Hit::Learn;
     }
+    if in_rect(&layout.mic, x, y) {
+        return Hit::Mic;
+    }
     for (i, r) in layout.sugs.iter().enumerate() {
         if in_rect(r, x, y) {
             return Hit::Sug(i);
         }
     }
     Hit::None
-}
-
-unsafe fn fill_rect_color(hdc: HDC, r: &RECT, color: u32) {
-    let br: HBRUSH = CreateSolidBrush(color);
-    FillRect(hdc, r, br);
-    DeleteObject(br);
 }
 
 unsafe fn draw_centered_text(hdc: HDC, r: &RECT, text: &str, color: u32) {
@@ -896,15 +1042,10 @@ unsafe fn draw_centered_text(hdc: HDC, r: &RECT, text: &str, color: u32) {
     );
 }
 
-unsafe fn paint_bar(hwnd: HWND, sh: &Arc<AppShared>, local: &LocalUi) {
+unsafe fn paint_bar(hwnd: HWND, sh: &Arc<AppShared>, local: &mut LocalUi) {
     let mut ps = std::mem::zeroed::<PAINTSTRUCT>();
     let hdc = BeginPaint(hwnd, &mut ps);
-    let mut client = RECT {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    };
+    let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     GetClientRect(hwnd, &mut client);
     let w = client.right;
     let h = client.bottom;
@@ -913,77 +1054,24 @@ unsafe fn paint_bar(hwnd: HWND, sh: &Arc<AppShared>, local: &LocalUi) {
         return;
     }
 
-    let mem_dc = CreateCompatibleDC(hdc);
-    let bmp = CreateCompatibleBitmap(hdc, w, h);
-    let old_bmp = SelectObject(mem_dc, bmp);
-    fill_rect_color(mem_dc, &client, BG_COLOR);
-    SetBkMode(mem_dc, 1); // TRANSPARENT
+    let dpi = GetDpiForWindow(hwnd).max(96);
+    let scale = dpi as f32 / 96.0;
+    local.gdi.ensure(hdc, w, h, dpi);
+    let mem_dc = local.gdi.mem_dc;
+    FillRect(mem_dc, &client, local.gdi.br_bg);
+    SetBkMode(mem_dc, 1);
 
-    let dpi = GetDpiForWindow(hwnd).max(96) as f32;
-    let scale = dpi / 96.0;
-    let font_main = CreateFontW(
-        -(15.0 * scale).round() as i32,
-        0,
-        0,
-        0,
-        FW_BOLD as i32,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET as u32,
-        OUT_DEFAULT_PRECIS as u32,
-        CLIP_DEFAULT_PRECIS as u32,
-        CLEARTYPE_QUALITY as u32,
-        (DEFAULT_PITCH | FF_SWISS) as u32,
-        wide("Segoe UI").as_ptr(),
-    );
-    let font_small = CreateFontW(
-        -(12.0 * scale).round() as i32,
-        0,
-        0,
-        0,
-        FW_BOLD as i32,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET as u32,
-        OUT_DEFAULT_PRECIS as u32,
-        CLIP_DEFAULT_PRECIS as u32,
-        CLEARTYPE_QUALITY as u32,
-        (DEFAULT_PITCH | FF_SWISS) as u32,
-        wide("Segoe UI").as_ptr(),
-    );
-    let font_emoji = CreateFontW(
-        -(14.0 * scale).round() as i32,
-        0,
-        0,
-        0,
-        FW_BOLD as i32,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET as u32,
-        OUT_DEFAULT_PRECIS as u32,
-        CLIP_DEFAULT_PRECIS as u32,
-        CLEARTYPE_QUALITY as u32,
-        (DEFAULT_PITCH | FF_SWISS) as u32,
-        wide("Segoe UI Emoji").as_ptr(),
-    );
-
-    let (slots, ai_set, num_sugs, learning, lang, status_text) = {
-        let ui = sh.ui.lock().unwrap();
+    let (slots, ai_set, num_sugs, learning, recording, lang, status_text) = {
+        let ui = sh.ui.lock().unwrap_or_else(|e| e.into_inner());
         let st = ui.status.as_ref().and_then(|(s, until)| {
-            if Instant::now() < *until {
-                Some(s.clone())
-            } else {
-                None
-            }
+            if Instant::now() < *until { Some(s.clone()) } else { None }
         });
         (
             ui.slots.clone(),
             ui.ai_set.clone(),
             ui.num_suggestions,
             ui.learning,
+            ui.recording,
             ui.lang,
             st,
         )
@@ -991,34 +1079,34 @@ unsafe fn paint_bar(hwnd: HWND, sh: &Arc<AppShared>, local: &LocalUi) {
     let layout = compute_layout(w, h, num_sugs, scale);
 
     // Мова
-    fill_rect_color(mem_dc, &layout.lang, LANG_BG);
-    let old_font = SelectObject(mem_dc, font_small);
+    FillRect(mem_dc, &layout.lang, local.gdi.br_lang);
+    let old_font = SelectObject(mem_dc, local.gdi.font_small);
     draw_centered_text(mem_dc, &layout.lang, lang.badge(), ACCENT_COLOR);
 
     // Підказки або статус
-    SelectObject(mem_dc, font_main);
+    SelectObject(mem_dc, local.gdi.font_main);
     if let Some(st) = status_text {
         let py = (3.0 * scale).round() as i32;
         let px = (4.0 * scale).round() as i32;
         let r = RECT {
             left: layout.lang.right + px,
             top: py,
-            right: layout.learn.left - px,
+            right: layout.mic.left - px,
             bottom: h - py,
         };
-        fill_rect_color(mem_dc, &r, BTN_BG);
+        FillRect(mem_dc, &r, local.gdi.br_btn);
         draw_centered_text(mem_dc, &r, &st, ACCENT_COLOR);
     } else {
         let center = num_sugs / 2;
         for (i, r) in layout.sugs.iter().enumerate() {
-            let bg = if local.hover == Hit::Sug(i) {
-                BTN_HOVER
+            let br = if local.hover == Hit::Sug(i) {
+                local.gdi.br_hover
             } else if i == center {
-                BTN_CENTER_BG
+                local.gdi.br_center
             } else {
-                BTN_BG
+                local.gdi.br_btn
             };
-            fill_rect_color(mem_dc, r, bg);
+            FillRect(mem_dc, r, br);
             if let Some(word) = slots.get(i) {
                 if !word.is_empty() {
                     let fg = if ai_set.contains(&word.to_lowercase()) {
@@ -1034,16 +1122,31 @@ unsafe fn paint_bar(hwnd: HWND, sh: &Arc<AppShared>, local: &LocalUi) {
         }
     }
 
+    // Кнопка мікрофона (голосовий ввід Groq Whisper)
+    SelectObject(mem_dc, local.gdi.font_emoji);
+    FillRect(
+        mem_dc,
+        &layout.mic,
+        if recording {
+            local.gdi.br_close
+        } else if local.hover == Hit::Mic {
+            local.gdi.br_hover
+        } else {
+            local.gdi.br_btn
+        },
+    );
+    draw_centered_text(
+        mem_dc,
+        &layout.mic,
+        if recording { "⏹" } else { "🎤" },
+        if recording { TEXT_COLOR } else { ACCENT_COLOR },
+    );
+
     // Кнопки справа
-    SelectObject(mem_dc, font_emoji);
-    fill_rect_color(
+    FillRect(
         mem_dc,
         &layout.learn,
-        if local.hover == Hit::Learn {
-            BTN_HOVER
-        } else {
-            BTN_BG
-        },
+        if local.hover == Hit::Learn { local.gdi.br_hover } else { local.gdi.br_btn },
     );
     draw_centered_text(
         mem_dc,
@@ -1052,46 +1155,28 @@ unsafe fn paint_bar(hwnd: HWND, sh: &Arc<AppShared>, local: &LocalUi) {
         if learning { ACCENT_COLOR } else { PAUSE_COLOR },
     );
 
-    SelectObject(mem_dc, font_main);
-    fill_rect_color(
+    SelectObject(mem_dc, local.gdi.font_main);
+    FillRect(
         mem_dc,
         &layout.settings,
-        if local.hover == Hit::Settings {
-            BTN_HOVER
-        } else {
-            BTN_BG
-        },
+        if local.hover == Hit::Settings { local.gdi.br_hover } else { local.gdi.br_btn },
     );
     draw_centered_text(mem_dc, &layout.settings, "⚙", MUTED_TEXT);
 
-    fill_rect_color(
+    FillRect(
         mem_dc,
         &layout.close,
-        if local.hover == Hit::Close {
-            CLOSE_HOVER
-        } else {
-            BTN_BG
-        },
+        if local.hover == Hit::Close { local.gdi.br_close } else { local.gdi.br_btn },
     );
     draw_centered_text(
         mem_dc,
         &layout.close,
         "✕",
-        if local.hover == Hit::Close {
-            TEXT_COLOR
-        } else {
-            MUTED_TEXT
-        },
+        if local.hover == Hit::Close { TEXT_COLOR } else { MUTED_TEXT },
     );
 
     BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
     SelectObject(mem_dc, old_font);
-    SelectObject(mem_dc, old_bmp);
-    DeleteObject(font_main);
-    DeleteObject(font_small);
-    DeleteObject(font_emoji);
-    DeleteObject(bmp);
-    DeleteDC(mem_dc);
     EndPaint(hwnd, &mut ps);
 }
 
@@ -1101,7 +1186,7 @@ fn spawn_download_and_reload(sh: Arc<AppShared>) {
     }
     set_status(&sh, Some("Завантаження словників...".into()), 60);
     thread::spawn(move || {
-        let cur_cfg = sh.cfg.lock().unwrap().clone();
+        let cur_cfg = sh.cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let target_dir = if !cur_cfg.ua_dict_path.is_empty() {
             std::path::Path::new(&cur_cfg.ua_dict_path)
                 .parent()
@@ -1127,7 +1212,7 @@ fn spawn_download_and_reload(sh: Arc<AppShared>) {
                 if let Ok(mut c) = sh.cfg.lock() {
                     *c = updated.clone();
                 }
-                let new_pred = SwiftPredictor::new(&updated.ua_dict_path, &updated.en_dict_path);
+                let new_pred = SwiftPredictor::new_with_profile(&updated.ua_dict_path, &updated.en_dict_path, &updated.profile);
                 let _ = sh.tx.send(InputEvent::SwapPredictor(Box::new(new_pred), updated));
                 set_status(
                     &sh,
@@ -1189,6 +1274,15 @@ unsafe fn show_settings_menu(hwnd: HWND, sh: &Arc<AppShared>) {
         wide("Перезавантажити config.ini та словники").as_ptr(),
     );
     AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+    let cur_profile = sh.cfg.lock().map(|c| c.profile.clone()).unwrap_or_else(|_| "personal".into());
+    let profile_label = if cur_profile == "work" {
+        "Профіль: Робочий (змінити на Особистий)"
+    } else {
+        "Профіль: Особистий (змінити на Робочий)"
+    };
+    AppendMenuW(menu, MF_STRING, MENU_PROFILE as usize, wide(profile_label).as_ptr());
+    AppendMenuW(menu, MF_STRING, MENU_STATS as usize, wide("Статистика точності").as_ptr());
+    AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
     AppendMenuW(
         menu,
         MF_STRING,
@@ -1198,12 +1292,21 @@ unsafe fn show_settings_menu(hwnd: HWND, sh: &Arc<AppShared>) {
 
     let mut pt = POINT { x: 0, y: 0 };
     GetCursorPos(&mut pt);
+    let bar = load_rect(&sh.bar_rect);
+    let anchor_x = if bar.right > bar.left { bar.right - 4 } else { pt.x };
+    let anchor_y = if bar.top > 20 { bar.top } else { pt.y };
+    let flags = if bar.top > 200 {
+        TPM_RIGHTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY
+    } else {
+        TPM_RIGHTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY
+    };
+    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
     SetForegroundWindow(hwnd);
     let cmd = TrackPopupMenu(
         menu,
-        TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
-        pt.x,
-        pt.y,
+        flags,
+        anchor_x,
+        anchor_y,
         0,
         hwnd,
         ptr::null(),
@@ -1226,6 +1329,18 @@ unsafe fn show_settings_menu(hwnd: HWND, sh: &Arc<AppShared>) {
             };
             if MessageBoxW(hwnd, wide(message).as_ptr(), wide("HVK AI Bar").as_ptr(), MB_YESNO | MB_ICONQUESTION) == IDYES {
                 let _ = sh.tx.send(InputEvent::Transfer(cmd));
+            }
+        }
+        MENU_PROFILE => {
+            let _ = sh.tx.send(InputEvent::ToggleProfile);
+        }
+        MENU_STATS => {
+            let (stx, srx) = mpsc::channel();
+            let _ = sh.tx.send(InputEvent::ShowStats(stx));
+            if let Ok((acc, shown)) = srx.recv_timeout(Duration::from_secs(2)) {
+                let pct = if shown > 0 { (acc as f64 * 100.0) / shown as f64 } else { 0.0 };
+                let msg = format!("Вибрано підказок: {acc}\nПоказано: {shown}\nТочність (CTR): {pct:.1}%");
+                MessageBoxW(hwnd, wide(&msg).as_ptr(), wide("Статистика точності").as_ptr(), 0);
             }
         }
         MENU_DOWNLOAD => spawn_download_and_reload(Arc::clone(sh)),
@@ -1251,7 +1366,7 @@ unsafe fn show_settings_menu(hwnd: HWND, sh: &Arc<AppShared>) {
                 if let Ok(mut c) = sh_bg.cfg.lock() {
                     *c = new_cfg.clone();
                 }
-                let pred = SwiftPredictor::new(&new_cfg.ua_dict_path, &new_cfg.en_dict_path);
+                let pred = SwiftPredictor::new_with_profile(&new_cfg.ua_dict_path, &new_cfg.en_dict_path, &new_cfg.profile);
                 let _ = sh_bg
                     .tx
                     .send(InputEvent::SwapPredictor(Box::new(pred), new_cfg));
@@ -1440,6 +1555,37 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             0
         }
+        WM_RBUTTONDOWN => {
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            GetClientRect(hwnd, &mut client);
+            let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+            let num_sugs = sh.ui.lock().map(|u| u.num_suggestions).unwrap_or(3);
+            if let Hit::Sug(idx) = hit_test(
+                &compute_layout(client.right, client.bottom, num_sugs, dpi / 96.0),
+                x,
+                y,
+            ) {
+                let word = sh.ui.lock().ok().and_then(|u| u.slots.get(idx).cloned()).unwrap_or_default();
+                if !word.is_empty() {
+                    let menu = CreatePopupMenu();
+                    let label = format!("Видалити «{word}» з пам’яті");
+                    AppendMenuW(menu, MF_STRING, MENU_BAN_WORD as usize, wide(&label).as_ptr());
+                    let mut pt = POINT { x: 0, y: 0 };
+                    GetCursorPos(&mut pt);
+                    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                    SetForegroundWindow(hwnd);
+                    let cmd = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, ptr::null()) as u32;
+                    PostMessageW(hwnd, WM_NULL, 0, 0);
+                    DestroyMenu(menu);
+                    if cmd == MENU_BAN_WORD {
+                        let _ = sh.tx.send(InputEvent::BanWord(word));
+                    }
+                }
+            }
+            0
+        }
         WM_LBUTTONDOWN => {
             let x = (lparam & 0xFFFF) as i16 as i32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
@@ -1459,6 +1605,44 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             ) {
                 Hit::Sug(idx) => {
                     let _ = sh.tx.send(InputEvent::ClickSuggestion(idx));
+                }
+                Hit::Mic => {
+                    let (api_key, model) = sh
+                        .cfg
+                        .lock()
+                        .map(|c| (c.groq_api_key.clone(), c.groq_model.clone()))
+                        .unwrap_or_default();
+                    if api_key.trim().is_empty() {
+                        set_status(sh, Some("Додай groq_api_key у config.ini".into()), 5);
+                    } else if sh.voice.is_recording() {
+                        if let Ok(mut ui) = sh.ui.lock() {
+                            ui.recording = false;
+                        }
+                        set_status(sh, Some("Розпізнавання...".into()), 15);
+                        let lang = sh.ui.lock().map(|u| u.lang).unwrap_or(Lang::Uk);
+                        let sh_cb = Arc::clone(sh);
+                        sh.voice.stop_and_transcribe(api_key, model, lang, move |res| {
+                            match res {
+                                Ok(text) => {
+                                    paste_text_instantly(&format!("{text} "), 0);
+                                    set_status(&sh_cb, None, 0);
+                                }
+                                Err(err) => {
+                                    set_status(&sh_cb, Some(err), 4);
+                                }
+                            }
+                        });
+                    } else {
+                        match sh.voice.start() {
+                            Ok(()) => {
+                                if let Ok(mut ui) = sh.ui.lock() {
+                                    ui.recording = true;
+                                }
+                                set_status(sh, Some("Запис... натисни ⏹ для вставки".into()), 30);
+                            }
+                            Err(err) => set_status(sh, Some(err), 4),
+                        }
+                    }
                 }
                 Hit::Learn => {
                     let _ = sh.tx.send(InputEvent::ToggleLearn);
@@ -1489,6 +1673,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if let Some(w) = local.worker.take() {
                 let _ = w.join();
             }
+            local.gdi.release();
             PostQuitMessage(0);
             0
         }
@@ -1503,6 +1688,7 @@ pub fn run(cfg: Config, pred: SwiftPredictor) -> Result<(), String> {
         ai_set: HashSet::new(),
         num_suggestions: cfg.num_suggestions,
         learning: cfg.learn_enabled,
+        recording: false,
         lang: win_hvk::get_active_language(),
         status: None,
     };
@@ -1510,6 +1696,7 @@ pub fn run(cfg: Config, pred: SwiftPredictor) -> Result<(), String> {
         ui: Mutex::new(ui),
         cfg: Mutex::new(cfg.clone()),
         ai: Arc::new(AiClient::new()),
+        voice: Arc::new(VoiceRecorder::new()),
         ai_req_id: Arc::new(AtomicU64::new(0)),
         tx,
         bar_hwnd: AtomicIsize::new(0),
@@ -1571,6 +1758,7 @@ pub fn run(cfg: Config, pred: SwiftPredictor) -> Result<(), String> {
         fg_hook: 0,
         loc_hook: 0,
         worker: Some(worker),
+        gdi: GdiCache::empty(),
     });
     unsafe {
         LOCAL_UI_PTR = &mut *local;
