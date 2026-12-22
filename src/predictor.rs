@@ -402,6 +402,11 @@ impl SwiftPredictor {
                 continue;
             }
             let ctx = ctx_slice.join(" ");
+            if !ctx_slice.iter().any(|t| t == BOS) {
+                let key = format!("@{ctx}");
+                let count = self.ng_add_mem(&key, &w, 1, false);
+                let _ = self.db_tx.send(DbOp::Ngram(key, w.clone(), count));
+            }
             let new_val = self.ng_add_mem(&ctx, &w, NG_USER_INC, false);
             let _ = self.db_tx.send(DbOp::Ngram(ctx, w.clone(), new_val));
         }
@@ -421,6 +426,19 @@ impl SwiftPredictor {
                 for (w, &c) in d {
                     *dist.entry(w.clone()).or_insert(0.0) += wt * (c as f64) / total;
                 }
+            }
+        }
+        for n in (1..=ctx.len()).rev() {
+            let key = format!("@{}", ctx[ctx.len()-n..].join(" "));
+            if let Some(personal) = self.ngrams.get(&key) {
+                let mut matched = false;
+                for (word, &count) in personal {
+                    if count >= 2 {
+                        *dist.entry(word.clone()).or_default() += 2.0 + (count as f64).ln();
+                        matched = true;
+                    }
+                }
+                if matched { break; }
             }
         }
         dist
@@ -448,6 +466,16 @@ impl SwiftPredictor {
                 break;
             }
             let key = chain[chain.len() - 2..].join(" ");
+            let personal = format!("@{key}");
+            if let Some(d) = self.ngrams.get(&personal) {
+                if let Some((word, &count)) = d.iter().max_by_key(|kv| kv.1) {
+                    if count >= 2 && count as f64 >= 0.6 * self.ngram_tot[&personal] as f64 {
+                        extra.push(word.clone());
+                        chain.push(word.clone());
+                        continue;
+                    }
+                }
+            }
             let Some(d) = self.ngrams.get(&key) else {
                 break;
             };
@@ -606,6 +634,7 @@ impl SwiftPredictor {
             if p_chars.len() >= 2 {
                 let repeats = (self.uses.get(w).copied().unwrap_or(0) - 1).clamp(0, 20);
                 base.min(5000.0) + 2800.0 * repeats as f64 + 4000.0 * context
+                    + if context >= 2.0 { 65000.0 } else { 0.0 }
             } else {
                 base + 20_000.0 * context
             }
@@ -697,6 +726,17 @@ mod tests {
                 assert_eq!(p.get_prefix_matches(prefix, &[], 1, true), vec![cap_first(word)]);
             }
             assert!(p.get_prefix_matches("pr", &[], 3, false).iter().all(|w| w != "привіт"));
+            let hello = vec!["привіт".to_string()];
+            let how = vec!["привіт".to_string(), "як".to_string()];
+            if first {
+                p.ng_add_mem("привіт", "друже", 1000, false);
+                for _ in 0..3 {
+                    p.learn("як", &hello);
+                    p.learn("ти", &how);
+                }
+            }
+            assert_eq!(p.predict_next(&hello, 1), vec!["як ти"]);
+            assert_eq!(p.predict_next(&how, 1), vec!["ти"]);
         }
         for name in ["test.dic", "hvk_context_memory.db"] {
             fs::remove_file(dir.join(name)).unwrap();
