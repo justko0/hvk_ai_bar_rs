@@ -222,6 +222,7 @@ enum InputEvent {
     ClickSuggestion(usize),
     BanWord(String),
     ToggleProfile,
+    RestoreWords,
     ShowStats(Sender<(u64, u64)>),
     ToggleLearn,
     SetSmartPunct(bool),
@@ -496,6 +497,7 @@ impl WorkerState {
             && self.cfg.gemini_enabled && !self.cfg.gemini_api_key.trim().is_empty()
         {
             let shared_cb = Arc::clone(&self.shared);
+            let blocked=self.pred.as_ref().map(|p|p.model.blocked.clone()).unwrap_or_default();
             self.shared.ai.spawn_fetch(
                 self.cfg.gemini_api_key.clone(),
                 self.cfg.gemini_model.clone(),
@@ -506,7 +508,10 @@ impl WorkerState {
                 req_id,
                 Arc::clone(&self.shared.ai_req_id),
                 move |merged, ai_set| {
-                    publish_suggestions(&shared_cb, merged, ai_set);
+                    let filtered=merged.into_iter().filter(|s| !blocked.contains(&clean_token(s.split_whitespace().next().unwrap_or("")))).collect();
+                    if shared_cb.ai_req_id.load(Ordering::Acquire)==req_id {
+                        publish_suggestions(&shared_cb, filtered, ai_set);
+                    }
                 },
             );
         }
@@ -555,7 +560,7 @@ impl WorkerState {
             let key = clean_token(&self.prefix);
             if !key.is_empty() {
                 if let Some(pred) = self.pred.as_mut() {
-                    pred.record_shown(&key, &matches);
+                    pred.model.shown();
                 }
             }
         }
@@ -567,9 +572,14 @@ impl WorkerState {
             InputEvent::Quit => return false,
             InputEvent::BanWord(word) => {
                 if let Some(pred) = self.pred.as_mut() {
-                    pred.ban_word(&word);
+                    pred.model.hide(&word);
+                    self.shared.ai_req_id.fetch_add(1,Ordering::AcqRel);
                 }
                 set_status(&self.shared, Some(format!("Видалено: {word}")), 3);
+                self.show_prefix();
+            }
+            InputEvent::RestoreWords => {
+                if let Some(p)=self.pred.as_mut(){p.model.restore();}
                 self.show_prefix();
             }
             InputEvent::ToggleProfile => {
@@ -593,7 +603,7 @@ impl WorkerState {
                 set_status(&self.shared, Some(label.into()), 4);
             }
             InputEvent::ShowStats(tx) => {
-                let stats = self.pred.as_ref().map(|p| p.accuracy_stats()).unwrap_or((0, 0));
+                let stats = self.pred.as_ref().map(|p| p.model.counts()).unwrap_or((0, 0));
                 let _ = tx.send(stats);
             }
             InputEvent::Shortcut | InputEvent::Nav => {
@@ -700,7 +710,14 @@ impl WorkerState {
                 let typed = std::mem::take(&mut self.prefix);
                 if self.cfg.learn_enabled && !typed.is_empty() {
                     if let Some(pred) = self.pred.as_mut() {
-                        pred.record_choice(&clean_token(&typed), &chosen);
+                        if let Ok(ui)=self.shared.ui.lock(){
+                            let center=ui.slots.len()/2;
+                            let prev=self.context.last().map(String::as_str).unwrap_or("");
+                            for (i,w) in ui.slots.iter().enumerate(){
+                                if !w.is_empty(){pred.model.vote(w,prev,i.abs_diff(center),i==idx);}
+                            }
+                            pred.model.record(idx==center);
+                        }
                     }
                 }
                 if self.cfg.learn_enabled && !typed.is_empty() && typed == chosen {
@@ -1280,6 +1297,7 @@ unsafe fn show_settings_menu(hwnd: HWND, sh: &Arc<AppShared>) {
     } else {
         "Профіль: Особистий (змінити на Робочий)"
     };
+    AppendMenuW(menu,MF_STRING,1099,wide("Відновити приховані слова").as_ptr());
     AppendMenuW(menu, MF_STRING, MENU_PROFILE as usize, wide(profile_label).as_ptr());
     AppendMenuW(menu, MF_STRING, MENU_STATS as usize, wide("Статистика точності").as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
@@ -1334,6 +1352,7 @@ unsafe fn show_settings_menu(hwnd: HWND, sh: &Arc<AppShared>) {
         MENU_PROFILE => {
             let _ = sh.tx.send(InputEvent::ToggleProfile);
         }
+        1099 => {let _=sh.tx.send(InputEvent::RestoreWords);}
         MENU_STATS => {
             let (stx, srx) = mpsc::channel();
             let _ = sh.tx.send(InputEvent::ShowStats(stx));

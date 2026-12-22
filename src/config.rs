@@ -1,77 +1,229 @@
-use serde::{Deserialize, Serialize};
+use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::ptr;
 
-pub const CONFIG_PATH: &str = "config.json";
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ,
+};
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct ApiKeys {
-    pub gemini: String,
-    pub groq: String,
-    pub cloudflare_email: String,
-    pub cloudflare_api_key: String,
-    pub cloudflare_account_id: String,
+use crate::win_hvk::wide;
+
+const RUN_REG_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const APP_REG_NAME: &str = "HVK_AI_Bar";
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub profile: String,
+    pub groq_api_key: String,
+    pub groq_model: String,
+    pub gemini_enabled: bool,
+    pub gemini_api_key: String,
+    pub gemini_model: String,
+    pub ua_dict_path: String,
+    pub en_dict_path: String,
+    pub bar_height: i32,
+    pub num_suggestions: usize,
+    pub learn_enabled: bool,
+    pub smart_punct: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ApiLimits {
-    pub gemini_daily: u32,
-    pub gemini_used: u32,
-    pub groq_daily: u32,
-    pub groq_used: u32,
-    pub cloudflare_neurons_daily: u32,
-    pub cloudflare_neurons_used: u32,
-    pub last_reset_day: String,
-}
-
-impl Default for ApiLimits {
+impl Default for Config {
     fn default() -> Self {
         Self {
-            gemini_daily: 300,
-            gemini_used: 0,
-            groq_daily: 100,
-            groq_used: 0,
-            cloudflare_neurons_daily: 10_000,
-            cloudflare_neurons_used: 0,
-            last_reset_day: String::new(),
+            profile: "personal".into(),
+            groq_api_key: String::new(),
+            groq_model: "whisper-large-v3-turbo".into(),
+            gemini_enabled: false,
+            gemini_api_key: String::new(),
+            gemini_model: "gemini-2.5-flash".to_string(),
+            ua_dict_path: String::new(),
+            en_dict_path: String::new(),
+            bar_height: 38,
+            num_suggestions: 3,
+            learn_enabled: true,
+            smart_punct: true,
         }
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct AppConfig {
-    pub api_keys: ApiKeys,
-    pub limits: ApiLimits,
-    pub autostart: bool,
-    pub smart_punctuation: bool,
-}
-
-impl Default for AppConfig {
-    fn default() -> Self {
-        Self {
-            api_keys: ApiKeys::default(),
-            limits: ApiLimits::default(),
-            autostart: false,
-            smart_punctuation: true,
-        }
+pub fn base_dir() -> PathBuf {
+    let root = env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+    if root.join("config.ini").is_file() || root.join("hvk_context_memory.db").is_file() {
+        return root;
     }
+    let data = root.join("HVK_Data");
+    if fs::create_dir_all(&data).is_ok() { return data; }
+    let fallback = env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or(root).join("HVK_Data");
+    let _ = fs::create_dir_all(&fallback);
+    fallback
 }
 
-impl AppConfig {
-    pub fn load() -> Self {
-        if Path::new(CONFIG_PATH).exists() {
-            if let Ok(data) = fs::read_to_string(CONFIG_PATH) {
-                if let Ok(cfg) = serde_json::from_str::<AppConfig>(&data) {
-                    return cfg;
-                }
+pub fn config_path() -> PathBuf {
+    base_dir().join("config.ini")
+}
+
+pub fn resolve_db_path_for_profile(ua:&str,en:&str,profile:&str)->PathBuf {
+    let path=resolve_db_path(ua,en);
+    if profile=="work" { path.with_file_name("hvk_work.db") } else { path }
+}
+
+pub fn resolve_db_path(ua_dict_path: &str, en_dict_path: &str) -> PathBuf {
+    let ref_path = if !ua_dict_path.is_empty() {
+        ua_dict_path
+    } else {
+        en_dict_path
+    };
+    if !ref_path.is_empty() {
+        if let Some(dir) = Path::new(ref_path).parent() {
+            if dir.is_dir() {
+                return dir.join("hvk_context_memory.db");
             }
         }
-        Self::default()
     }
+    base_dir().join("hvk_context_memory.db")
+}
 
-    pub fn save(&self) -> std::io::Result<()> {
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        fs::write(CONFIG_PATH, json)
+pub fn load_config() -> Config {
+    let mut cfg = Config::default();
+    let path = config_path();
+    let Ok(raw) = fs::read_to_string(&path) else {
+        if !path.exists() { let _ = save_config(&cfg); }
+        return cfg;
+    };
+    let text = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let mut in_settings = false;
+    for line in text.lines() {
+        let s = line.trim();
+        if s.is_empty() || s.starts_with('#') || s.starts_with(';') {
+            continue;
+        }
+        if s.starts_with('[') && s.ends_with(']') {
+            in_settings = s[1..s.len() - 1].trim().eq_ignore_ascii_case("SETTINGS");
+            continue;
+        }
+        if !in_settings {
+            continue;
+        }
+        let Some((k, v)) = s.split_once('=') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        match key.as_str() {
+            "profile" if val=="work" => cfg.profile=val.into(),
+            "groq_api_key" => cfg.groq_api_key=val.into(),
+            "groq_model" if !val.is_empty() => cfg.groq_model=val.into(),
+            "gemini_enabled" => cfg.gemini_enabled = val == "1",
+            "gemini_api_key" => cfg.gemini_api_key = val.to_string(),
+            "gemini_model" if !val.is_empty() => cfg.gemini_model = val.to_string(),
+            "ua_dict_path" => cfg.ua_dict_path = val.to_string(),
+            "en_dict_path" => cfg.en_dict_path = val.to_string(),
+            "bar_height" => {
+                if let Ok(h) = val.parse::<i32>() {
+                    cfg.bar_height = h.clamp(28, 72);
+                }
+            }
+            "num_suggestions" => {
+                if let Ok(n) = val.parse::<usize>() {
+                    cfg.num_suggestions = n.clamp(3, 5);
+                }
+            }
+            "learn_enabled" => cfg.learn_enabled = val != "0",
+            "smart_punct" => cfg.smart_punct = val != "0",
+            _ => {}
+        }
+    }
+    cfg
+}
+
+pub fn save_config(cfg: &Config) -> std::io::Result<()> {
+    let content = format!(
+        "[SETTINGS]\n\
+profile = {}\ngroq_api_key = {}\ngroq_model = {}\n\
+gemini_enabled = {}\n\
+gemini_api_key = {}\n\
+gemini_model = {}\n\
+ua_dict_path = {}\n\
+en_dict_path = {}\n\
+bar_height = {}\n\
+num_suggestions = {}\n\
+learn_enabled = {}\n\
+smart_punct = {}\n",
+        cfg.profile,cfg.groq_api_key,cfg.groq_model,
+        u8::from(cfg.gemini_enabled),
+        cfg.gemini_api_key,
+        cfg.gemini_model,
+        cfg.ua_dict_path,
+        cfg.en_dict_path,
+        cfg.bar_height,
+        cfg.num_suggestions.clamp(3, 5),
+        if cfg.learn_enabled { 1 } else { 0 },
+        if cfg.smart_punct { 1 } else { 0 },
+    );
+    fs::write(config_path(), content)
+}
+
+pub fn is_autostart_enabled() -> bool {
+    let subkey = wide(RUN_REG_PATH);
+    let name = wide(APP_REG_NAME);
+    let mut hkey: HKEY = 0;
+    unsafe {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return false;
+        }
+        let mut val_type: u32 = 0;
+        let mut size: u32 = 0;
+        let ok = RegQueryValueExW(
+            hkey,
+            name.as_ptr(),
+            ptr::null(),
+            &mut val_type,
+            ptr::null_mut(),
+            &mut size,
+        ) == 0
+            && size > 2;
+        RegCloseKey(hkey);
+        ok
+    }
+}
+
+pub fn set_autostart(enable: bool) {
+    let subkey = wide(RUN_REG_PATH);
+    let name = wide(APP_REG_NAME);
+    let mut hkey: HKEY = 0;
+    unsafe {
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        ) != 0
+        {
+            return;
+        }
+        if enable {
+            if let Ok(exe) = env::current_exe() {
+                let cmd = format!("\"{}\"", exe.display());
+                let w = wide(&cmd);
+                let byte_len = (w.len() * 2) as u32;
+                RegSetValueExW(
+                    hkey,
+                    name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    w.as_ptr() as *const u8,
+                    byte_len,
+                );
+            }
+        } else {
+            RegDeleteValueW(hkey, name.as_ptr());
+        }
+        RegCloseKey(hkey);
     }
 }
