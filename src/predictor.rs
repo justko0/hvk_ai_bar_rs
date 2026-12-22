@@ -270,10 +270,10 @@ impl SwiftPredictor {
                         let w = clean_token(&row.0);
                         if valid_len(&w) {
                             let lang = detect_lang(&w);
-                            let count = match self.freq[lang.idx()].get(&w) {
+                            let count = if row.1 == 300 { 1 } else { match self.freq[lang.idx()].get(&w) {
                                 Some(base) => row.1.saturating_sub(*base) / LEARN_BOOST,
                                 None => 2 + row.1.saturating_sub(LEARN_NEW_FREQ) / LEARN_BOOST,
-                            };
+                            }};
                             self.uses.insert(w.clone(), count.max(1));
                             self.set_word(lang, &w, row.1, true, false);
                         }
@@ -391,7 +391,7 @@ impl SwiftPredictor {
         self.set_word(lang, &w, new_f, false, true);
         let _ = self.db_tx.send(DbOp::Word(w.clone(), new_f));
 
-        let start = history.len().saturating_sub(3);
+        let start = history.len().saturating_sub(3).max(history.iter().rposition(|w| w == BOS).unwrap_or(0));
         let hist = &history[start..];
         for n in 1..=3 {
             if hist.len() < n {
@@ -413,7 +413,7 @@ impl SwiftPredictor {
     }
 
     fn next_dist(&self, context: &[String]) -> HashMap<String, f64> {
-        let start = context.len().saturating_sub(3);
+        let start = context.len().saturating_sub(3).max(context.iter().rposition(|w| w == BOS).unwrap_or(0));
         let ctx = &context[start..];
         let mut dist: HashMap<String, f64> = HashMap::new();
         for &(n, wt) in &[(3usize, 0.5f64), (2, 0.3), (1, 0.2)] {
@@ -424,7 +424,7 @@ impl SwiftPredictor {
             if let Some(d) = self.ngrams.get(&key) {
                 let total = (*self.ngram_tot.get(&key).unwrap_or(&1)).max(1) as f64;
                 for (w, &c) in d {
-                    *dist.entry(w.clone()).or_insert(0.0) += wt * (c as f64) / total;
+                    *dist.entry(w.clone()).or_insert(0.0) += wt * (c as f64) / (total + 10.0);
                 }
             }
         }
@@ -434,7 +434,7 @@ impl SwiftPredictor {
                 let mut matched = false;
                 for (word, &count) in personal {
                     if count >= 2 {
-                        *dist.entry(word.clone()).or_default() += 2.0 + (count as f64).ln();
+                        *dist.entry(word.clone()).or_default() += 2.0 + (count as f64).ln() * n as f64;
                         matched = true;
                     }
                 }
@@ -493,13 +493,13 @@ impl SwiftPredictor {
     }
 
     pub fn predict_next(&self, context: &[String], limit: usize) -> Vec<String> {
-        if context.is_empty() {
+        if context.is_empty() || limit == 0 {
             return Vec::new();
         }
         let mut dist = self.next_dist(context);
         dist.remove(BOS);
         let mut ranked: Vec<(String, f64)> = dist.into_iter().collect();
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
         let mut out = Vec::new();
         let mut seen = HashSet::new();
@@ -517,6 +517,34 @@ impl SwiftPredictor {
             }
         }
         out
+    }
+
+    fn corrections(&self, chars: &[char], lang: Lang) -> HashSet<String> {
+        let dict = &self.freq[lang.idx()];
+        let alphabet = match lang {
+            Lang::Uk => "абвгґдеєжзиіїйклмнопрстуфхцчшщьюя'-",
+            Lang::En => "abcdefghijklmnopqrstuvwxyz'-",
+        };
+        let mut hits = HashSet::new();
+        let mut buf = String::with_capacity(chars.len() * 4 + 4);
+        for i in 0..=chars.len() {
+            buf.clear();
+            buf.extend(&chars[..i]);
+            let end = buf.len();
+            let mut check = |middle: &[char], skip: usize| {
+                buf.truncate(end);
+                buf.extend(middle);
+                buf.extend(&chars[i + skip..]);
+                if dict.contains_key(buf.as_str()) { hits.insert(buf.clone()); }
+            };
+            if i < chars.len() { check(&[], 1); }
+            if i + 1 < chars.len() { check(&[chars[i + 1], chars[i]], 2); }
+            for c in alphabet.chars() {
+                check(&[c], 0);
+                if i < chars.len() && chars[i] != c { check(&[c], 1); }
+            }
+        }
+        hits
     }
 
     fn osa(a: &[char], b: &[char], max_d: usize) -> usize {
@@ -648,12 +676,23 @@ impl SwiftPredictor {
             ranked.truncate(limit);
         }
         ranked.sort_by(compare);
+        if p_chars.len() >= 3 && p_chars.len() <= 36 && !freq.contains_key(&p) {
+            let mut fixes: Vec<_> = self.corrections(&p_chars, lang).into_iter()
+                .filter(|w| !w.starts_with(&p))
+                .map(|w| (score_of(&w), w)).collect();
+            fixes.sort_by(compare);
+            if let Some((score, word)) = fixes.into_iter().next() {
+                let position = if ranked.is_empty() || score > ranked[0].0 + 1500.0 { 0 } else { 1 };
+                ranked.insert(position, (score, word));
+                ranked.truncate(limit);
+            }
+        }
         pool.extend(ranked.into_iter().map(|(_, w)| w));
 
         let mut seen: HashSet<String> = pool.iter().cloned().collect();
         let mut results: Vec<String> = pool.into_iter().map(|w| self.fmt(&w, is_cap)).collect();
 
-        if results.len() < limit && p_chars.len() >= 2 {
+        if results.len() < limit && (3..=36).contains(&p_chars.len()) {
             let max_d = if p_chars.len() <= 4 { 1 } else { 2 };
             let lp = p_chars.len();
             let candidates: Vec<String> = self.bucket(lang, first_ch).to_vec();
@@ -737,6 +776,11 @@ mod tests {
             }
             assert_eq!(p.predict_next(&hello, 1), vec!["як ти"]);
             assert_eq!(p.predict_next(&how, 1), vec!["ти"]);
+            for typo in ["пивіт", "приивіт", "привит", "првиіт", "оривіт", "ривіт"] {
+                assert_eq!(p.get_prefix_matches(typo, &[], 1, false), vec!["привіт"], "{typo}");
+            }
+            assert_eq!(p.get_prefix_matches("hlelo", &[], 1, false), vec!["hello"]);
+            assert_eq!(p.predict_next(&["привіт".into(), BOS.into()], 3), Vec::<String>::new());
         }
         for name in ["test.dic", "hvk_context_memory.db"] {
             fs::remove_file(dir.join(name)).unwrap();
