@@ -57,6 +57,7 @@ pub struct SwiftPredictor {
     ngram_tot: HashMap<String, i64>,
     pending: HashMap<String, u8>,
     uses: HashMap<String, i64>,
+    everyday: [HashSet<String>; 2],
     db_tx: Sender<DbOp>,
     writer: Option<JoinHandle<()>>,
 }
@@ -85,6 +86,7 @@ impl SwiftPredictor {
             ngram_tot: HashMap::new(),
             pending: HashMap::new(),
             uses: HashMap::new(),
+            everyday: [HashSet::new(), HashSet::new()],
             db_tx,
             writer: Some(writer),
         };
@@ -239,6 +241,9 @@ impl SwiftPredictor {
 
             self.set_word(lang, &low, f, true, false);
             let li = lang.idx();
+            if base_boost > 0 && !self.everyday[li].is_empty() {
+                self.everyday[li].insert(low.clone());
+            }
             if orig != low && orig.chars().next().map(char::is_uppercase).unwrap_or(false) {
                 self.display[li].entry(low).or_insert(orig);
             } else if orig == low {
@@ -255,6 +260,15 @@ impl SwiftPredictor {
             self.read_dic_file(Path::new(en_dict_path), Some(Lang::En), 0);
         }
         let custom_dic = self.storage_dir.join("custom.dic");
+        for li in 0..2 {
+            let mut common: Vec<_> = self.freq[li].iter().filter(|(_, f)| **f > 4).collect();
+            common.sort_unstable_by(|(a, fa), (b, fb)| fb.cmp(fa).then_with(|| a.cmp(b)));
+            if let Some((_, threshold)) = common.get(9999) {
+                let cutoff = **threshold;
+                self.everyday[li] = common.iter().take_while(|(_, f)| **f >= cutoff)
+                    .map(|(w, _)| (*w).clone()).collect();
+            }
+        }
         self.read_dic_file(&custom_dic, None, 50);
 
         if let Ok(conn) = Connection::open(&self.db_path) {
@@ -667,7 +681,13 @@ impl SwiftPredictor {
                 base + 20_000.0 * context
             }
         };
-        let mut ranked: Vec<_> = pool.drain(..).map(|w| (score_of(&w), w)).collect();
+        let core = &self.everyday[li];
+        let short = p_chars.len() <= 3 && !core.is_empty() && pool.iter().any(|w|
+            core.contains(w) || self.uses.contains_key(w) || dist.contains_key(w));
+        let mut ranked: Vec<_> = pool.drain(..)
+            .filter(|w| !short || core.contains(w) || self.uses.contains_key(w)
+                || dist.contains_key(w) || w == &p)
+            .map(|w| (score_of(&w), w)).collect();
         let compare = |a: &(f64, String), b: &(f64, String)| {
             b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
         };
@@ -692,7 +712,7 @@ impl SwiftPredictor {
         let mut seen: HashSet<String> = pool.iter().cloned().collect();
         let mut results: Vec<String> = pool.into_iter().map(|w| self.fmt(&w, is_cap)).collect();
 
-        if results.len() < limit && (3..=36).contains(&p_chars.len()) {
+        if results.len() < limit && (4..=36).contains(&p_chars.len()) {
             let max_d = if p_chars.len() <= 4 { 1 } else { 2 };
             let lp = p_chars.len();
             let candidates: Vec<String> = self.bucket(lang, first_ch).to_vec();
@@ -776,6 +796,12 @@ mod tests {
             }
             assert_eq!(p.predict_next(&hello, 1), vec!["як ти"]);
             assert_eq!(p.predict_next(&how, 1), vec!["ти"]);
+            p.everyday[0].insert("просто".into());
+            p.set_word(Lang::Uk, "призма", 4, false, true);
+            let early = p.get_prefix_matches("пр", &[], 5, false);
+            assert_eq!(early[0], "привіт");
+            assert!(!early.iter().any(|w| w == "призма"));
+            assert_eq!(p.get_prefix_matches("приз", &[], 1, false), vec!["призма"]);
             for typo in ["пивіт", "приивіт", "привит", "првиіт", "оривіт", "ривіт"] {
                 assert_eq!(p.get_prefix_matches(typo, &[], 1, false), vec!["привіт"], "{typo}");
             }
