@@ -5,3 +5,9 @@
 config.ini
 crash.log
 best_*.dic
+
+HVK_Data/
+dialog.txt
+memory.json
+memory-*.json
+custom.dic
