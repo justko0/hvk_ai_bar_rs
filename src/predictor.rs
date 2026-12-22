@@ -641,6 +641,12 @@ impl SwiftPredictor {
         out
     }
 
+    pub fn learn_edit(&mut self,before:&str,after:&str){
+        if !self.is_known(after)||before.len()>96||after.len()>96{return}
+        let a:Vec<_>=before.chars().collect();let b:Vec<_>=after.chars().collect();
+        if Self::osa(&a,&b,1)==1{self.model.correction(before,after);}
+    }
+
     fn corrections(&self, chars: &[char], lang: Lang) -> HashSet<String> {
         let dict = &self.freq[lang.idx()];
         let alphabet = match lang {
@@ -947,6 +953,8 @@ mod tests {
             for typo in ["пивіт", "приивіт", "привит", "првиіт", "оривіт", "ривіт"] {
                 assert_eq!(p.get_prefix_matches(typo, &[], 1, false), vec!["привіт"], "{typo}");
             }
+            p.learn_edit("привт","привіт");
+            assert!(p.model.preference("привт","привіт")>0.0);
             for i in 0..12 {
                 let word=format!("test{}",(b'a'+i) as char);
                 p.set_word(Lang::En,&word,5000-i as i64,false,true);

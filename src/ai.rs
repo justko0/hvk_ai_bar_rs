@@ -51,6 +51,8 @@ impl AiClient {
         caps: bool,
         req_id: u64,
         req_counter: Arc<AtomicU64>,
+        target:isize,
+        page:u64,
         on_done: impl FnOnce(Vec<String>, HashSet<String>) + Send + 'static,
     ) {
         let needed = num_suggestions.saturating_sub(existing_local.len());
@@ -109,6 +111,7 @@ impl AiClient {
                 );
                 let mut fetched = Vec::new();
                 if req_counter.load(Ordering::Acquire)!=req_id{return}
+                if !crate::overlay::cloud_target(target,page){return}
                 let response = client
                     .agent
                     .post(&url)
@@ -182,7 +185,7 @@ impl AiClient {
                 }
             }
             if req_counter.load(Ordering::Acquire) == req_id {
-                on_done(merged, added);
+                if crate::overlay::cloud_target(target,page){on_done(merged, added);}
             }
         });
         *self.pending.lock().unwrap_or_else(|e|e.into_inner())=Some(job);
@@ -196,4 +199,16 @@ impl AiClient {
             c.clear();
         }
     }
+}
+
+#[test]
+fn latest_job_wins(){
+    let c=AiClient::new();
+    let (tx,rx)=std::sync::mpsc::channel();
+    for i in 0..8{
+        let out=tx.clone();
+        *c.pending.lock().unwrap()=Some(Box::new(move||{let _=out.send(i);}));
+        let _=c.wake.try_send(());
+    }
+    assert_eq!(rx.recv_timeout(Duration::from_secs(4)).unwrap(),7);
 }

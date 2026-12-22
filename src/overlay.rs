@@ -306,6 +306,11 @@ struct AppShared {
     dl_busy: AtomicBool,
 }
 
+pub(crate) fn cloud_target(h:isize,page:u64)->bool{
+    h!=0 && focus::current()==h && (page==0 || focus::page(h)==page)
+        && SHARED.get().is_some_and(|sh|!sh.suspended.load(Ordering::Acquire))
+        && privacy::Guard::new().allowed() && focus::current()==h
+}
 static SHARED: OnceLock<Arc<AppShared>> = OnceLock::new();
 
 struct GdiCache {
@@ -473,6 +478,7 @@ fn set_status(shared: &Arc<AppShared>, msg: Option<String>, ttl_secs: u64) {
 struct WorkerState {
     page:u64,
     times:std::collections::VecDeque<u64>,
+    edited:Option<String>,
     sample:Option<Vec<String>>,
     windows:std::collections::HashMap<(isize,String),Vec<String>>,
     active:Option<(isize,String)>,
@@ -493,6 +499,7 @@ impl WorkerState {
     }
 
     fn clear_prefix(&mut self, clear_history: bool) {
+        self.edited=None;
         self.sample=None;
         self.prefix.clear();
         if clear_history {
@@ -553,6 +560,7 @@ impl WorkerState {
                 caps,
                 req_id,
                 Arc::clone(&self.shared.ai_req_id),
+                self.active.as_ref().map(|v|v.0).unwrap_or(0),self.page,
                 move |merged, ai_set| {
                     let filtered=merged.into_iter().filter(|s| !blocked.contains(&clean_token(s.split_whitespace().next().unwrap_or("")))).collect();
                     if shared_cb.ai_req_id.load(Ordering::Acquire)==req_id {
@@ -569,6 +577,11 @@ impl WorkerState {
         } else {
             clean_token(word)
         };
+        if let Some(before)=self.edited.take(){
+            if self.cfg.learn_enabled && !tok.is_empty() && before!=tok {
+                if let Some(p)=self.pred.as_mut(){p.learn_edit(&before,&tok);}
+            }
+        }
         if let Some(sample)=self.sample.take(){
             if self.cfg.learn_enabled && tok.chars().count()>2{
                 if let Some(p)=self.pred.as_mut(){p.model.measure(&sample,&tok);}
@@ -845,7 +858,9 @@ impl WorkerState {
                 self.auto_space = false;
                 self.sync_auto_space();
                 if !self.prefix.is_empty() {
+                    if self.edited.is_none()&&self.prefix.chars().count()>=3{self.edited=Some(clean_token(&self.prefix));}
                     self.prefix.pop();
+                    if self.prefix.is_empty(){self.edited=None;self.sample=None;}
                 } else if after_space
                     && !self.context.is_empty()
                     && self.context.last().map(String::as_str) != Some(BOS)
@@ -994,6 +1009,7 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
                 let in_hvk = hvk.width() > 0 && hvk.contains(ms.pt.x, ms.pt.y);
                 let in_bar = sh.visible.load(Ordering::Acquire) && bar.contains(ms.pt.x, ms.pt.y);
                 if !in_hvk && !in_bar {
+                    sh.ai_req_id.fetch_add(1,Ordering::AcqRel);
                     sh.auto_space.store(false,Ordering::Release);
                     sh.voice_target.store(0,Ordering::Release);
                     let _ = sh.tx.send(InputEvent::ResetHistory);
@@ -1854,7 +1870,7 @@ pub fn run(cfg: Config, pred: SwiftPredictor) -> Result<(), String> {
     let worker_shared = Arc::clone(&shared);
     let worker = thread::spawn(move || {
         let mut st = WorkerState {
-            page:0,times:Default::default(),sample:None,windows:Default::default(),active:None,
+            edited:None,page:0,times:Default::default(),sample:None,windows:Default::default(),active:None,
             pred: Some(pred),
             cfg,
             context: Vec::new(),
@@ -1863,7 +1879,7 @@ pub fn run(cfg: Config, pred: SwiftPredictor) -> Result<(), String> {
             auto_space: false,
             shared: worker_shared,
         };
-        let guard = privacy::Guard::new();
+        let mut guard = privacy::Guard::new();
         while let Ok(ev) = rx.recv() {
             if matches!(&ev,InputEvent::Char(_)|InputEvent::Space|InputEvent::Enter|InputEvent::Backspace|InputEvent::ClickSuggestion(_)){
                 let h=focus::current();
@@ -1873,12 +1889,15 @@ pub fn run(cfg: Config, pred: SwiftPredictor) -> Result<(), String> {
                 }
                 if st.active.is_none(){st.active=focus::app(h).map(|name|(h,name));}
                 let name=st.active.as_ref().map(|x|x.1.as_str()).unwrap_or("");
-                if name.is_empty()||st.shared.suspended.load(Ordering::Acquire)||focus::excluded(name,&st.cfg.exclude)||!guard.allowed()||focus::current()!=h{
+                let browser=focus::browser(name);
+                if name.is_empty()||st.shared.suspended.load(Ordering::Acquire)||focus::excluded(name,&st.cfg.exclude)||focus::current()!=h{
                     st.clear_prefix(true);st.active=None;st.page=0;continue
                 }
-                if focus::browser(name){
+                let Some(changed)=guard.changed(browser) else {st.clear_prefix(true);st.active=None;st.page=0;continue};
+                if focus::current()!=h{st.clear_prefix(true);st.active=None;st.page=0;continue}
+                if browser{
                     let page=focus::page(h);
-                    if page==0 || page!=st.page{
+                    if changed || page==0 || page!=st.page{
                         st.clear_prefix(true);st.page=page;
                         if page==0||matches!(ev,InputEvent::ClickSuggestion(_)){continue}
                     }
