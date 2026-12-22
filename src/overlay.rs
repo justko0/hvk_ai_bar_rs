@@ -93,6 +93,115 @@ const MENU_SMART_PUNCT: u32 = 1003;
 const MENU_RESET_MEM: u32 = 1004;
 const MENU_OPEN_CFG: u32 = 1005;
 const MENU_RELOAD: u32 = 1006;
+const EXPORT: u32 = 1011;
+const IMPORT: u32 = 1012;
+const CHAT: u32 = 1013;
+const FOLDER: u32 = 1014;
+
+fn transfer_memory(db: &std::path::Path, dir: &std::path::Path, action: u32)
+    -> Result<String, Box<dyn std::error::Error>> {
+    use std::fs;
+    use std::collections::HashMap;
+    use rusqlite::params;
+    type Memory = (Vec<(String, i64)>, Vec<(String, String, i64)>);
+    let mut conn = rusqlite::Connection::open(db)?;
+    predictor::init_schema(&conn)?;
+    if action == EXPORT {
+        let mut w = conn.prepare("SELECT word,freq FROM user_words")?;
+        let mut n = conn.prepare("SELECT ctx,next,freq FROM ngrams")?;
+        let snapshot: Memory = (
+            w.query_map([], |r| Ok((r.get(0)?,r.get(1)?)))?.collect::<rusqlite::Result<_>>()?,
+            n.query_map([], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?.collect::<rusqlite::Result<_>>()?,
+        );
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis();
+        let name = format!("memory-{stamp}.json");
+        let file = fs::OpenOptions::new().write(true).create_new(true).open(dir.join(&name))?;
+        let mut out = std::io::BufWriter::new(file);
+        serde_json::to_writer(&mut out, &snapshot)?;
+        std::io::Write::flush(&mut out)?;
+        return Ok(name);
+    }
+    let chat = action == CHAT;
+    let input = dir.join(if chat { "dialog.txt" } else { "memory.json" });
+    if fs::metadata(&input)?.len() > 64 * 1024 * 1024 { return Err("Файл більший за 64 МБ".into()); }
+    let raw = fs::read_to_string(input)?;
+    let data = raw.trim_start_matches('\u{feff}');
+    let (words, pairs): Memory = if chat {
+        let mut lines = data.lines();
+        let author = lines.next().unwrap_or("").trim();
+        if author.is_empty() || author.contains(':') { return Err("Перший рядок — твоє ім’я".into()); }
+        let mut counts = HashMap::<String,i64>::new();
+        let mut links = HashMap::<(String,String),i64>::new();
+        for line in lines {
+            let Some((who, message)) = line.split_once(':') else { continue };
+            if who.trim() != author { continue; }
+            for sentence in message.split(['.', '!', '?']) {
+                let mut hist = Vec::<String>::new();
+                for token in sentence.split_whitespace() {
+                    if token.contains('@') || token.contains('/') || token.chars().any(|c| c.is_numeric()) {
+                        hist.clear(); continue;
+                    }
+                    let word = clean_token(token);
+                    if !crate::text::valid_len(&word) || word == BOS { hist.clear(); continue; }
+                    *counts.entry(word.clone()).or_default() += 1;
+                    for n in 1..=hist.len() {
+                        let ctx = hist[hist.len()-n..].join(" ");
+                        *links.entry((ctx.clone(),word.clone())).or_default() += predictor::NG_USER_INC;
+                        *links.entry((format!("@{ctx}"),word.clone())).or_default() += 1;
+                    }
+                    if hist.len() == 3 { hist.remove(0); }
+                    hist.push(word);
+                }
+            }
+        }
+        if counts.is_empty() { return Err("Немає реплік вибраного автора".into()); }
+        (counts.into_iter().collect(),links.into_iter().map(|((c,w),f)|(c,w,f)).collect())
+    } else { serde_json::from_str(data)? };
+    let tx = conn.transaction()?;
+    let valid = |w: &str| w != BOS && crate::text::valid_len(w) && clean_token(w) == w;
+    let size = words.len();
+    for (w,f) in words {
+        if !valid(&w) || !(1..=1_000_000_000).contains(&f) { return Err("Некоректний словник".into()); }
+        let freq = if chat {
+            let current: i64 = tx.query_row("SELECT COALESCE(MAX(freq),0) FROM user_words WHERE word=?1", [&w], |r| r.get(0))?;
+            current + f * 40
+        } else { f };
+        tx.execute("INSERT INTO user_words VALUES (?1,?2) ON CONFLICT(word) DO UPDATE SET freq=MAX(freq,excluded.freq)",params![w,freq])?;
+    }
+    for (ctx,w,f) in pairs {
+        let context = ctx.trim_start_matches('@');
+        if !valid(&w) || !(1..=1_000_000_000).contains(&f) || context.split(' ').count()>3 ||
+            !context.split(' ').all(|s| s == BOS || valid(s)) { return Err("Некоректна фраза".into()); }
+        tx.execute("INSERT INTO ngrams(ctx,next,freq) VALUES (?1,?2,?3) ON CONFLICT(ctx,next) DO UPDATE SET freq=CASE WHEN ?4 THEN freq+excluded.freq ELSE MAX(freq,excluded.freq) END",params![ctx,w,f,chat])?;
+    }
+    tx.commit()?;
+    Ok(format!("Імпортовано слів: {size}"))
+}
+
+#[test]
+fn dialog_roundtrip() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("hvk-chat-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let db = dir.join("first.db");
+    fs::write(dir.join("dialog.txt"), "Я\nЯ: Привіт як ти?\nДруг: чужий текст\nЯ: привіт як ти").unwrap();
+    transfer_memory(&db, &dir, CHAT).unwrap();
+    let name = transfer_memory(&db, &dir, EXPORT).unwrap();
+    let raw = fs::read_to_string(dir.join(&name)).unwrap();
+    assert!(!raw.contains("чужий"));
+    assert!(raw.contains("@привіт як"));
+    fs::write(dir.join("memory.json"), raw).unwrap();
+    let db2 = dir.join("second.db");
+    for _ in 0..2 { transfer_memory(&db2, &dir, IMPORT).unwrap(); }
+    let c = rusqlite::Connection::open(db2).unwrap();
+    let n: i64 = c.query_row("SELECT freq FROM ngrams WHERE ctx='@привіт як' AND next='ти'", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 2);
+    drop(c);
+    for file in ["first.db","second.db","dialog.txt","memory.json", &name] {
+        fs::remove_file(dir.join(file)).unwrap();
+    }
+    let _ = fs::remove_dir(dir);
+}
 
 enum InputEvent {
     Char(char),
@@ -108,6 +217,7 @@ enum InputEvent {
     SetSmartPunct(bool),
     SwapPredictor(Box<SwiftPredictor>, Config),
     ResetMemory(Sender<Result<(), String>>),
+    Transfer(u32),
     Quit,
 }
 
@@ -389,6 +499,16 @@ impl WorkerState {
                 if hwnd != 0 {
                     unsafe { PostMessageW(hwnd, WM_APP_REPOS, 0, 0) };
                 }
+            }
+            InputEvent::Transfer(action) => {
+                let Some(old) = self.pred.take() else { return true };
+                let path = old.db_path.clone();
+                drop(old);
+                let result = transfer_memory(&path, &config::base_dir(), action);
+                self.pred = Some(SwiftPredictor::new(&self.cfg.ua_dict_path, &self.cfg.en_dict_path));
+                self.shared.ai.clear_cache();
+                self.clear_prefix(true);
+                set_status(&self.shared, Some(result.unwrap_or_else(|e| format!("Помилка: {e}"))), 10);
             }
             InputEvent::ResetMemory(done_tx) => {
                 let db_path = self
@@ -998,6 +1118,11 @@ fn spawn_download_and_reload(sh: Arc<AppShared>) {
 
 unsafe fn show_settings_menu(hwnd: HWND, sh: &Arc<AppShared>) {
     let menu = CreatePopupMenu();
+    for (id, label) in [(FOLDER,"Відкрити папку даних"),(EXPORT,"Експорт пам’яті в JSON"),
+        (IMPORT,"Імпорт пам’яті з memory.json"),(CHAT,"Навчання з dialog.txt")] {
+        AppendMenuW(menu, MF_STRING, id as usize, wide(label).as_ptr());
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
     let autostart = config::is_autostart_enabled();
     let smart_punct = sh.smart_punct.load(Ordering::Acquire);
 
@@ -1057,6 +1182,17 @@ unsafe fn show_settings_menu(hwnd: HWND, sh: &Arc<AppShared>) {
     DestroyMenu(menu);
 
     match cmd {
+        FOLDER => { let _ = Command::new("explorer.exe").arg(config::base_dir()).spawn(); }
+        EXPORT | IMPORT | CHAT => {
+            let message = match cmd {
+                CHAT => "dialog.txt (UTF-8) у папці даних. Перший рядок — твоє ім’я. Далі кожна репліка з нового рядка у форматі Ім’я: текст. Повторний імпорт збільшує вагу. Навчити локально?",
+                IMPORT => "Об’єднати memory.json з поточною пам’яттю? Для однакових записів буде використано більшу вагу.",
+                _ => "Створити локальну копію слів і фраз? JSON не зашифрований.",
+            };
+            if MessageBoxW(hwnd, wide(message).as_ptr(), wide("HVK AI Bar").as_ptr(), MB_YESNO | MB_ICONQUESTION) == IDYES {
+                let _ = sh.tx.send(InputEvent::Transfer(cmd));
+            }
+        }
         MENU_DOWNLOAD => spawn_download_and_reload(Arc::clone(sh)),
         MENU_AUTOSTART => config::set_autostart(!autostart),
         MENU_SMART_PUNCT => {

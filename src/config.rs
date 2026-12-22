@@ -41,10 +41,18 @@ impl Default for Config {
 }
 
 pub fn base_dir() -> PathBuf {
-    env::current_exe()
+    let root = env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."))
+        .unwrap_or_else(|| PathBuf::from("."));
+    if root.join("config.ini").is_file() || root.join("hvk_context_memory.db").is_file() {
+        return root;
+    }
+    let data = root.join("HVK_Data");
+    if fs::create_dir_all(&data).is_ok() { return data; }
+    let fallback = env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or(root).join("HVK_Data");
+    let _ = fs::create_dir_all(&fallback);
+    fallback
 }
 
 pub fn config_path() -> PathBuf {
@@ -71,6 +79,7 @@ pub fn load_config() -> Config {
     let mut cfg = Config::default();
     let path = config_path();
     let Ok(raw) = fs::read_to_string(&path) else {
+        if !path.exists() { let _ = save_config(&cfg); }
         return cfg;
     };
     let text = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
