@@ -15,6 +15,7 @@ const APP_REG_NAME: &str = "HVK_AI_Bar";
 
 #[derive(Clone, Debug)]
 pub struct Config {
+    pub gemini_enabled: bool,
     pub gemini_api_key: String,
     pub gemini_model: String,
     pub ua_dict_path: String,
@@ -28,6 +29,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            gemini_enabled: false,
             gemini_api_key: String::new(),
             gemini_model: "gemini-2.5-flash".to_string(),
             ua_dict_path: String::new(),
@@ -102,6 +104,7 @@ pub fn load_config() -> Config {
         let key = k.trim().to_ascii_lowercase();
         let val = v.trim();
         match key.as_str() {
+            "gemini_enabled" => cfg.gemini_enabled = val == "1",
             "gemini_api_key" => cfg.gemini_api_key = val.to_string(),
             "gemini_model" if !val.is_empty() => cfg.gemini_model = val.to_string(),
             "ua_dict_path" => cfg.ua_dict_path = val.to_string(),
@@ -127,6 +130,7 @@ pub fn load_config() -> Config {
 pub fn save_config(cfg: &Config) -> std::io::Result<()> {
     let content = format!(
         "[SETTINGS]\n\
+gemini_enabled = {}\n\
 gemini_api_key = {}\n\
 gemini_model = {}\n\
 ua_dict_path = {}\n\
@@ -135,6 +139,7 @@ bar_height = {}\n\
 num_suggestions = {}\n\
 learn_enabled = {}\n\
 smart_punct = {}\n",
+        u8::from(cfg.gemini_enabled),
         cfg.gemini_api_key,
         cfg.gemini_model,
         cfg.ua_dict_path,

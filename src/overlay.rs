@@ -97,6 +97,7 @@ const EXPORT: u32 = 1011;
 const IMPORT: u32 = 1012;
 const CHAT: u32 = 1013;
 const FOLDER: u32 = 1014;
+const GEMINI: u32 = 1015;
 
 fn transfer_memory(db: &std::path::Path, dir: &std::path::Path, action: u32)
     -> Result<String, Box<dyn std::error::Error>> {
@@ -215,6 +216,7 @@ enum InputEvent {
     ClickSuggestion(usize),
     ToggleLearn,
     SetSmartPunct(bool),
+    ToggleGemini,
     SwapPredictor(Box<SwiftPredictor>, Config),
     ResetMemory(Sender<Result<(), String>>),
     Transfer(u32),
@@ -392,7 +394,7 @@ impl WorkerState {
 
         if local.len() < self.cfg.num_suggestions
             && self.cfg.learn_enabled
-            && !self.cfg.gemini_api_key.trim().is_empty()
+            && self.cfg.gemini_enabled && !self.cfg.gemini_api_key.trim().is_empty()
         {
             let shared_cb = Arc::clone(&self.shared);
             self.shared.ai.spawn_fetch(
@@ -476,6 +478,22 @@ impl WorkerState {
                 let hwnd = self.shared.bar_hwnd.load(Ordering::Acquire);
                 if hwnd != 0 {
                     unsafe { PostMessageW(hwnd, WM_APP_UPDATE, 0, 0) };
+                }
+            }
+            InputEvent::ToggleGemini => {
+                self.clear_prefix(true);
+                self.shared.ai.clear_cache();
+                let mut next = self.cfg.clone();
+                next.gemini_enabled = !next.gemini_enabled;
+                if next.gemini_enabled && next.gemini_api_key.trim().is_empty() {
+                    set_status(&self.shared, Some("Додай gemini_api_key у config.ini та перезавантаж налаштування".into()), 8);
+                } else if config::save_config(&next).is_err() {
+                    set_status(&self.shared, Some("Не вдалося зберегти config.ini".into()), 6);
+                } else {
+                    self.cfg = next;
+                    if let Ok(mut cfg) = self.shared.cfg.lock() { *cfg = self.cfg.clone(); }
+                    let msg = if self.cfg.gemini_enabled { "Gemini увімкнено" } else { "Gemini вимкнено" };
+                    set_status(&self.shared, Some(msg.into()), 3);
                 }
             }
             InputEvent::SetSmartPunct(v) => {
@@ -1125,6 +1143,9 @@ fn spawn_download_and_reload(sh: Arc<AppShared>) {
 
 unsafe fn show_settings_menu(hwnd: HWND, sh: &Arc<AppShared>) {
     let menu = CreatePopupMenu();
+    let enabled = sh.cfg.lock().map(|c| c.gemini_enabled).unwrap_or(false);
+    AppendMenuW(menu, MF_STRING | if enabled { MF_CHECKED } else { MF_UNCHECKED },
+        GEMINI as usize, wide("Підказки Gemini").as_ptr());
     for (id, label) in [(FOLDER,"Відкрити папку даних"),(EXPORT,"Експорт пам’яті в JSON"),
         (IMPORT,"Імпорт пам’яті з memory.json"),(CHAT,"Навчання з dialog.txt")] {
         AppendMenuW(menu, MF_STRING, id as usize, wide(label).as_ptr());
@@ -1189,6 +1210,11 @@ unsafe fn show_settings_menu(hwnd: HWND, sh: &Arc<AppShared>) {
     DestroyMenu(menu);
 
     match cmd {
+        GEMINI => {
+            if enabled || MessageBoxW(hwnd, wide("Коли навчання активне й локальних підказок бракує, до Google надсилатиметься до 8 останніх слів поточного речення. Можлива оплата за тарифом API. Увімкнути?").as_ptr(), wide("Gemini").as_ptr(), MB_YESNO | MB_ICONQUESTION) == IDYES {
+                let _ = sh.tx.send(InputEvent::ToggleGemini);
+            }
+        }
         FOLDER => { let _ = Command::new("explorer.exe").arg(config::base_dir()).spawn(); }
         EXPORT | IMPORT | CHAT => {
             let message = match cmd {
