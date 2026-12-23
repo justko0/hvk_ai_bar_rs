@@ -135,10 +135,9 @@ fn tab(id:i32)->Option<usize>{
         15|17|31|33|34|53|55=>Some(0),
         16|19|20|60..=64=>Some(1),
         1001|1011..=1013|1099=>Some(2),
-        11|12|18|1015|41=>Some(3),
-        13|14|22|23|24|32|1105|1106=>Some(4),
-        21|1103|1004|1017=>Some(5),
-        1002|1005|1006|1014|1102|1104=>Some(6),
+        11|12|13|14|18|22|23|24|32|41|1015|1105|1106=>Some(3),
+        21|1103|1004|1017=>Some(4),
+        1002|1005|1006|1014|1102|1104=>Some(5),
         _=>None
     }
 }
@@ -196,10 +195,10 @@ unsafe fn build_window(c:Config)->HWND{
         c.cf_account_id,c.cf_api_token];
     for page in 0..NAV.len(){
         for &(id,row,_) in fields(page){
-            if page==4{
-                let (x,w)=if id==22{(664,70)}else{(410,322)};
+            if page==3{
+                let (x,w)=if matches!(id,18|22){(664,70)}else{(410,322)};
                 let ry=voice_y(row);
-                add(id,&data[(id-11)as usize],x,ry+10,w,22);
+                add(id,&data[(id-11)as usize],x,ry+7,w,20);
             }else{
                 let (x,w)=if matches!(id,11..=14|21){(410,322)}else{(664,70)};
                 add(id,&data[(id-11)as usize],x,y(row)+15,w,22);
@@ -212,7 +211,7 @@ unsafe fn build_window(c:Config)->HWND{
         (34,4,"Навчатися під час набору",c.learn_enabled),
         (32,0,"Розпізнавати офлайн  ·  whisper.cpp",c.offline)
     ]{
-        let (tw,ty,th)=if id==32{(312,voice_y(0),40)}else{(WIDTH,y(row),51)};
+        let (tw,ty,th)=if id==32{(312,voice_y(7),34)}else{(WIDTH,y(row),51)};
         let control=add(id,label,LEFT,ty,tw,th);
         SetWindowLongPtrW(control,GWLP_USERDATA,on as isize);
     }
@@ -229,12 +228,20 @@ unsafe fn build_window(c:Config)->HWND{
         (MENU_AUTOSTART,0,if config::is_autostart_enabled(){"Вимкнути автозапуск"}else{"Увімкнути автозапуск"}),
         (FOLDER,1,"Відкрити папку даних"),(MENU_OPEN_CFG,2,"Редагувати config.ini"),
         (MENU_RELOAD,3,"Перечитати параметри та словники"),(1102,4,"Діагностика"),
-    ]{add(id as i32,label,LEFT,y(row),if id==1102{250}else{WIDTH},51);}
+    ]{{
+        let (bx,by,bw,bh)=match id{
+            GEMINI=>(LEFT,342,256,34),
+            41=>(LEFT+268,342,WIDTH-268,34),
+            1102=>(LEFT,y(row),250,51),
+            _=>(LEFT,y(row),WIDTH,51),
+        };
+        add(id as i32,label,bx,by,bw,bh);
+    }}
     add(1104,"Збірки на GitHub",LEFT+260,y(4),WIDTH-260,51);
-    add(1105,"Встановити офлайн-голос",LEFT,340,256,42);
-    add(1106,"Статистика квот голосу",LEFT+268,340,WIDTH-268,42);
+    add(1105,"Встановити офлайн-голос",LEFT,382,256,36);
+    add(1106,"Статистика квот",LEFT+268,382,WIDTH-268,36);
     add(42,"Скасувати",504,473,113,39);add(40,"Зберегти",628,473,128,39);
-    switch(h,if PAUSED.get(){5}else{0});
+    switch(h,if PAUSED.get(){4}else{0});
     DIRTY.set(false);
     SetTimer(h,1,60,None);
     h
