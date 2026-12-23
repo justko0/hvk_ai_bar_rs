@@ -55,7 +55,7 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
         WM_DRAWITEM=>{if l!=0{draw(h,l);}return 1}
         WM_CTLCOLOREDIT=>{
             SetTextColor(w as isize,super::TEXT_COLOR);
-            SetBkColor(w as isize,0x191919);
+            SetBkColor(w as isize,0x121214);
             return BRUSH.get()
         }
         WM_TIMER=>{hover(h);return 0}
@@ -175,7 +175,7 @@ unsafe fn build_window(c:Config)->HWND{
     SetWindowPos(h,HWND_TOPMOST,work.left+(work.right-work.left-px(W))/2,work.top+(work.bottom-work.top-px(H))/2,px(W),px(H),SWP_NOACTIVATE);
     let region=CreateRoundRectRgn(0,0,px(W)+1,px(H)+1,px(28),px(28));
     if SetWindowRgn(h,region,0)==0{DeleteObject(region);}
-    EDIT_FONT.set(font(15,false,false));BRUSH.set(CreateSolidBrush(0x191919));
+    EDIT_FONT.set(font(15,false,false));BRUSH.set(CreateSolidBrush(0x121214));
     let add=|id:i32,text:&str,x:i32,y:i32,w:i32,height:i32|{
         let edit=(11..=24).contains(&id);
         let style=if edit{128|if matches!(id,11|13|24){32}else{0}}else{11};
@@ -187,8 +187,8 @@ unsafe fn build_window(c:Config)->HWND{
         ctrl
     };
     for (i,(_,name,_)) in NAV.iter().enumerate(){add(200+i as i32,name,12,96+46*i as i32,180,42);}
-    add(MENU_PROFILE as i32,if c.profile=="work"{"Робочий  ⇄"}else{"Особистий  ⇄"},12,472,180,42);
-    add(43,"Закрити",730,18,32,32);
+    add(MENU_PROFILE as i32,if c.profile=="work"{"Робочий  ⇄"}else{"Особистий  ⇄"},12,590,180,38);
+    add(43,"Закрити",W-52,18,32,32);
     let data=[c.gemini_api_key,c.gemini_model,c.groq_api_key,c.groq_model,
         c.num_suggestions.to_string(),c.bar_height.to_string(),c.min_prefix.to_string(),
         c.threshold.to_string(),c.opacity.to_string(),format!("{:06X}",c.accent),c.exclude,c.mic.to_string(),
@@ -196,11 +196,20 @@ unsafe fn build_window(c:Config)->HWND{
     for page in 0..NAV.len(){
         for &(id,row,_) in fields(page){
             if page==3{
-                let (x,w)=if matches!(id,18|22){(664,70)}else{(410,322)};
-                let ry=voice_y(row);
-                add(id,&data[(id-11)as usize],x,ry+7,w,20);
+                let (fx,fy,fw)=match id{
+                    11=>(COL1_X+8,310,COL_W-16),
+                    12=>(COL2_X+8,310,COL_W-16),
+                    13=>(COL1_X+8,368,COL_W-16),
+                    14=>(COL2_X+8,368,COL_W-16),
+                    23=>(COL1_X+8,426,COL_W-16),
+                    24=>(COL2_X+8,426,COL_W-16),
+                    18=>(COL1_X+8,516,94),
+                    22=>(COL1_X+136,516,94),
+                    _=>(COL1_X+8,310,COL_W-16),
+                };
+                add(id,&data[(id-11)as usize],fx,fy,fw,20);
             }else{
-                let (x,w)=if matches!(id,11..=14|21){(410,322)}else{(664,70)};
+                let (x,w)=if id==21{(410,WIDTH-208)}else{(LEFT+WIDTH-100,76)};
                 add(id,&data[(id-11)as usize],x,y(row)+15,w,22);
             }
         }
@@ -211,12 +220,12 @@ unsafe fn build_window(c:Config)->HWND{
         (34,4,"Навчатися під час набору",c.learn_enabled),
         (32,0,"Розпізнавати офлайн  ·  whisper.cpp",c.offline)
     ]{
-        let (tw,ty,th)=if id==32{(312,voice_y(7),34)}else{(WIDTH,y(row),51)};
-        let control=add(id,label,LEFT,ty,tw,th);
+        let (tx,tw,ty,th)=if id==32{(COL2_X,COL_W,492,34)}else{(LEFT,WIDTH,y(row),52)};
+        let control=add(id,label,tx,ty,tw,th);
         SetWindowLongPtrW(control,GWLP_USERDATA,on as isize);
     }
-    add(53,"3",636,y(0)+8,50,35);add(55,"5",692,y(0)+8,50,35);
-    for (i,color) in COLORS.iter().enumerate(){add(60+i as i32,&format!("{color:06X}"),455+i as i32*37,y(4)+9,32,32);}
+    add(53,"3",LEFT+WIDTH-122,y(0)+9,50,34);add(55,"5",LEFT+WIDTH-66,y(0)+9,50,34);
+    for (i,color) in COLORS.iter().enumerate(){add(60+i as i32,&format!("{color:06X}"),LEFT+WIDTH-305+i as i32*37,y(4)+10,32,32);}
     for (id,row,label) in [
         (MENU_DOWNLOAD,0,"Оновити український та англійський словники"),
         (CHAT,1,"Навчити з діалогу"),(EXPORT,2,"Експортувати пам’ять"),(IMPORT,3,"Імпортувати пам’ять"),
@@ -230,17 +239,17 @@ unsafe fn build_window(c:Config)->HWND{
         (MENU_RELOAD,3,"Перечитати параметри та словники"),(1102,4,"Діагностика"),
     ]{{
         let (bx,by,bw,bh)=match id{
-            GEMINI=>(LEFT,342,256,34),
-            41=>(LEFT+268,342,WIDTH-268,34),
+            GEMINI=>(LEFT+16,222,190,28),
+            41=>(LEFT+216,222,190,28),
             1102=>(LEFT,y(row),250,51),
             _=>(LEFT,y(row),WIDTH,51),
         };
         add(id as i32,label,bx,by,bw,bh);
     }}
     add(1104,"Збірки на GitHub",LEFT+260,y(4),WIDTH-260,51);
-    add(1105,"Встановити офлайн-голос",LEFT,382,256,36);
-    add(1106,"Статистика квот",LEFT+268,382,WIDTH-268,36);
-    add(42,"Скасувати",504,473,113,39);add(40,"Зберегти",628,473,128,39);
+    add(1105,"Встановити офлайн-голос",COL2_X,532,COL_W,32);
+    add(1106,"Статистика квот",LEFT+416,222,192,28);
+    add(42,"Скасувати",W-278,590,118,38);add(40,"Зберегти",W-150,590,124,38);
     switch(h,if PAUSED.get(){4}else{0});
     DIRTY.set(false);
     SetTimer(h,1,60,None);

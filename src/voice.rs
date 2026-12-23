@@ -118,16 +118,41 @@ pub fn install_offline_whisper(on_progress: impl Fn(&str)) -> Result<(), String>
         on_progress("Завантаження whisper.cpp для Windows…");
         let zip_path = dir.join("whisper-bin-x64.zip");
         let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(120))
+            .redirects(10)
+            .timeout(Duration::from_secs(180))
             .build();
-        let resp = agent
-            .get("https://github.com/ggml-org/whisper.cpp/releases/latest/download/whisper-bin-x64.zip")
-            .call()
-            .map_err(|e| format!("Не вдалося завантажити whisper-cli: {e}"))?;
-        let mut reader = resp.into_reader();
-        let mut out = fs::File::create(&zip_path).map_err(|e| e.to_string())?;
-        std::io::copy(&mut reader, &mut out).map_err(|e| e.to_string())?;
-        drop(out);
+        let urls = [
+            "https://github.com/ggml-org/whisper.cpp/releases/latest/download/whisper-bin-x64.zip",
+            "https://github.com/ggerganov/whisper.cpp/releases/latest/download/whisper-bin-x64.zip",
+        ];
+        let mut downloaded = false;
+        let mut last_err = String::new();
+        for url in urls {
+            match agent
+                .get(url)
+                .set("User-Agent", "HVK_AI_Bar/1.0")
+                .call()
+            {
+                Ok(resp) => {
+                    let mut reader = resp.into_reader();
+                    let mut out = fs::File::create(&zip_path).map_err(|e| e.to_string())?;
+                    if let Err(e) = std::io::copy(&mut reader, &mut out) {
+                        last_err = e.to_string();
+                        drop(out);
+                        let _ = fs::remove_file(&zip_path);
+                        continue;
+                    }
+                    downloaded = true;
+                    break;
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                }
+            }
+        }
+        if !downloaded {
+            return Err(format!("Не вдалося завантажити whisper-cli ({last_err})"));
+        }
 
         on_progress("Розпакування whisper.cpp…");
         let zip_s = zip_path.to_string_lossy().replace('\'', "''");
@@ -150,10 +175,12 @@ pub fn install_offline_whisper(on_progress: impl Fn(&str)) -> Result<(), String>
     if !model.is_file() {
         on_progress("Завантаження моделі ggml-base.bin (~142 МБ)…");
         let agent = ureq::AgentBuilder::new()
+            .redirects(10)
             .timeout(Duration::from_secs(300))
             .build();
         let resp = agent
             .get("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin")
+            .set("User-Agent", "HVK_AI_Bar/1.0")
             .call()
             .map_err(|e| format!("Не вдалося завантажити ggml-base.bin: {e}"))?;
         let tmp = model.with_extension("bin.tmp");

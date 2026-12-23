@@ -1,10 +1,11 @@
 use super::{field,checked,wide};
 use super::super::{BG_COLOR,BTN_BG,BTN_HOVER,TEXT_COLOR,PAUSE_COLOR,AI_COLOR};
+use crate::voice;
 use windows_sys::Win32::{Foundation::*,Graphics::Gdi::*,UI::WindowsAndMessaging::*};
 use std::cell::Cell;
 
-pub const W:i32=784;
-pub const H:i32=536;
+pub const W:i32=880;
+pub const H:i32=640;
 pub const NAV:[(&str,&str,&str);6]=[
     ("\u{e765}","Підказки","Вибери, як клавіатура доповнює твої слова."),
     ("\u{e790}","Вигляд","Зміни вигляд панелі та переглянь результат."),
@@ -14,10 +15,15 @@ pub const NAV:[(&str,&str,&str);6]=[
     ("\u{e713}","Система","Запуск, файли програми та діагностика."),
 ];
 pub const COLORS:[u32;5]=[0x99ffcc,0x4fc3f7,0xc792ea,0xffbb82,0xff8fa3];
-pub const BASE:u32=0x242424;
-const SUB:u32=0xc1bbb7;
-const EDGE:u32=0x454542;
-const DARK:u32=0x191919;
+pub const BASE:u32=0x161618;
+const SIDE_BG:u32=0x1c1c1e;
+const CARD_BG:u32=0x222225;
+const CARD_EDGE:u32=0x333338;
+const SUB:u32=0x9e9ea7;
+const EDGE:u32=0x3d3d44;
+const DARK:u32=0x121214;
+const TRACK_BG:u32=0x2f2f35;
+
 thread_local!{
     pub static PAGE:Cell<usize>=const{Cell::new(0)};
     pub static SCALE:Cell<f32>=const{Cell::new(1.0)};
@@ -28,6 +34,7 @@ thread_local!{
     pub static PAUSED:Cell<bool>=const{Cell::new(false)};
     pub static DIRTY:Cell<bool>=const{Cell::new(false)};
 }
+
 pub fn px(n:i32)->i32{(n as f32*SCALE.get()).round() as i32}
 pub fn rect(x:i32,y:i32,w:i32,h:i32)->RECT{RECT{left:px(x),top:px(y),right:px(x+w),bottom:px(y+h)}}
 pub unsafe fn font(size:i32,bold:bool,icon:bool)->isize{
@@ -61,23 +68,47 @@ unsafe fn label(dc:HDC,mut r:RECT,s:&str,c:u32,size:i32,weight:u8,center:bool){
     DrawTextW(dc,t.as_mut_ptr(),-1,&mut r,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX|if center{DT_CENTER}else{0});
     SelectObject(dc,old);DeleteObject(f);
 }
-pub const LEFT:i32=232;
-pub const WIDTH:i32=524;
-pub fn y(i:i32)->i32{100+i*58}
-pub fn voice_y(i:i32)->i32{88+i*36}
+
+pub const LEFT:i32=228;
+pub const WIDTH:i32=624;
+pub fn y(i:i32)->i32{106+i*62}
+
+// Two-column layout geometry for Page 3 ("Голос і API")
+pub const COL_W:i32=290;
+pub const COL1_X:i32=LEFT+16;
+pub const COL2_X:i32=LEFT+16+COL_W+12;
 
 pub fn fields(page:usize)->&'static [(i32,i32,&'static str)]{
     match page{
         0=>&[(15,0,"Кількість підказок"),(17,1,"Починати з літер  ·  1–4")],
         1=>&[(16,2,"Висота панелі  ·  28–72 пкс"),(19,3,"Непрозорість  ·  100–255"),(20,4,"Акцент  ·  HEX")],
         3=>&[
-            (11,0,"Ключ Gemini"),(12,1,"Модель Gemini"),(18,2,"Поріг для Gemini  ·  0–100 %"),
-            (13,3,"Ключ Groq"),(14,4,"Модель Groq"),
-            (23,5,"CF Account ID"),(24,6,"CF API Token"),
-            (22,7,"Мікрофон"),
+            (11,0,"Gemini API Key"),(12,1,"Gemini модель"),
+            (13,2,"Groq API Key"),(14,3,"Groq модель"),
+            (23,4,"Cloudflare Account ID"),(24,5,"Cloudflare API Token"),
+            (18,6,"Поріг Gemini (0–100%)"),(22,7,"Індекс мікрофона (0–128)"),
         ],
         4=>&[(21,1,"Винятки")],
         _=>&[]
+    }
+}
+
+unsafe fn draw_quota_bar(d:HDC,x:i32,top:i32,w:i32,title:&str,used:u32,limit:u32,unit:&str,bar_color:u32){
+    let pct=if limit>0{((used as f32/limit as f32)*100.0).min(100.0) as i32}else{0};
+    let info=format!("{title}: {used} / {limit} {unit}");
+    label(d,rect(x,top,w-60,18),&info,TEXT_COLOR,12,0,false);
+    let pct_str=format!("{pct}%");
+    let mut pr=rect(x+w-56,top,56,18);
+    let f=font(12,true,false);let old=SelectObject(d,f);
+    SetBkMode(d,1);SetTextColor(d,bar_color);
+    let mut t=wide(&pct_str);
+    DrawTextW(d,t.as_mut_ptr(),-1,&mut pr,DT_SINGLELINE|DT_VCENTER|DT_RIGHT|DT_NOPREFIX);
+    SelectObject(d,old);DeleteObject(f);
+
+    rounded(d,rect(x,top+20,w,6),TRACK_BG,TRACK_BG,3);
+    let fill_w=((w as f32)*(pct as f32/100.0)).round() as i32;
+    if fill_w>2{
+        rounded(d,rect(x,top+20,fill_w.max(6),6),bar_color,bar_color,3);
     }
 }
 
@@ -85,76 +116,97 @@ unsafe fn body(h:HWND,d:HDC){
     let a=accent(h);
     let page=PAGE.get();
     fill(d,rect(0,0,W,H),BASE);
-    fill(d,rect(0,0,204,H),BG_COLOR);
-    fill(d,rect(203,0,1,H),0x353535);
+    fill(d,rect(0,0,204,H),SIDE_BG);
+    fill(d,rect(203,0,1,H),CARD_EDGE);
+
+    // Brand header
     rounded(d,rect(20,24,36,36),a,a,10);
-    label(d,rect(20,24,36,36),"\u{e765}",DARK,21,2,true);
-    label(d,rect(66,18,132,27),"HVK AI Bar",TEXT_COLOR,18,1,false);
+    label(d,rect(20,24,36,36),"\u{e720}",DARK,20,2,true);
+    label(d,rect(66,18,130,27),"HVK AI Bar",TEXT_COLOR,17,1,false);
     label(d,rect(67,43,128,18),"Налаштування",SUB,12,0,false);
-    fill(d,rect(18,78,168,1),0x383838);
-    label(d,rect(LEFT,20,440,35),NAV[page].1,TEXT_COLOR,25,1,false);
-    label(d,rect(LEFT,58,WIDTH,22),NAV[page].2,SUB,14,0,false);
-    for &(id,row,title) in fields(page){
-        if page==3{
-            let top=voice_y(row);
-            if id==22{
-                rounded(d,rect(LEFT+320,top,WIDTH-320,34),BTN_BG,0x383838,8);
-                label(d,rect(LEFT+332,top,92,34),title,TEXT_COLOR,13,0,false);
-                let focus=windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus()==GetDlgItem(h,id);
-                rounded(d,rect(655,top+4,87,26),DARK,if focus{a}else{EDGE},6);
-            }else if id==18{
-                rounded(d,rect(LEFT,top,WIDTH,34),BTN_BG,0x383838,8);
-                label(d,rect(LEFT+16,top,250,34),title,TEXT_COLOR,13,0,false);
-                let focus=windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus()==GetDlgItem(h,id);
-                rounded(d,rect(655,top+4,87,26),DARK,if focus{a}else{EDGE},6);
-            }else{
-                rounded(d,rect(LEFT,top,WIDTH,34),BTN_BG,0x383838,8);
-                label(d,rect(LEFT+16,top,148,34),title,TEXT_COLOR,13,0,false);
-                let focus=windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus()==GetDlgItem(h,id);
-                rounded(d,rect(400,top+4,342,26),DARK,if focus{a}else{EDGE},6);
-            }
-        }else{
+    fill(d,rect(18,78,168,1),CARD_EDGE);
+
+    // Page Title
+    label(d,rect(LEFT,20,520,34),NAV[page].1,TEXT_COLOR,24,1,false);
+    label(d,rect(LEFT,56,WIDTH,20),NAV[page].2,SUB,13,0,false);
+
+    if page==3{
+        // Card 1: Quota & Chain Dashboard
+        rounded(d,rect(LEFT,88,WIDTH,174),CARD_BG,CARD_EDGE,12);
+        label(d,rect(LEFT+16,98,WIDTH-32,20),"Ланцюжок: 1. Gemini → 2. Groq → 3. Cloudflare → 4. Офлайн",TEXT_COLOR,13,1,false);
+        let stats=voice::load_stats();
+        draw_quota_bar(d,LEFT+16,124,WIDTH-32,"1. Gemini",stats.gemini_used,voice::GEMINI_DAILY_LIMIT,"зап./день",bgr(0x4fc3f7));
+        draw_quota_bar(d,LEFT+16,156,WIDTH-32,"2. Groq",stats.groq_used,voice::GROQ_DAILY_LIMIT,"зап./день",bgr(0xc792ea));
+        draw_quota_bar(d,LEFT+16,188,WIDTH-32,"3. Cloudflare",stats.cf_neurons_used,voice::CF_DAILY_NEURONS,"нейр./день",bgr(0xffbb82));
+        // Buttons inside Card 1 are placed at y=220 (GEMINI, 41)
+
+        // Card 2: Two-column API Keys & Models
+        rounded(d,rect(LEFT,274,WIDTH,196),CARD_BG,CARD_EDGE,12);
+        let rows=[
+            (COL1_X,284,"Gemini API Key",11),(COL2_X,284,"Gemini модель",12),
+            (COL1_X,342,"Groq API Key",13),(COL2_X,342,"Groq модель",14),
+            (COL1_X,400,"Cloudflare Account ID",23),(COL2_X,400,"Cloudflare API Token",24),
+        ];
+        for (fx,fy,title,id) in rows{
+            label(d,rect(fx,fy,COL_W,18),title,SUB,12,0,false);
+            let focus=windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus()==GetDlgItem(h,id);
+            rounded(d,rect(fx,fy+20,COL_W,32),DARK,if focus{a}else{EDGE},7);
+        }
+
+        // Card 3: Mic, Threshold, Offline whisper.cpp
+        rounded(d,rect(LEFT,482,WIDTH,92),CARD_BG,CARD_EDGE,12);
+        label(d,rect(COL1_X,492,135,18),"Поріг Gemini (%)",SUB,12,0,false);
+        let f18=windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus()==GetDlgItem(h,18);
+        rounded(d,rect(COL1_X,512,110,28),DARK,if f18{a}else{EDGE},6);
+
+        label(d,rect(COL1_X+128,492,160,18),"Мікрофон (0–128)",SUB,12,0,false);
+        let f22=windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus()==GetDlgItem(h,22);
+        rounded(d,rect(COL1_X+128,512,110,28),DARK,if f22{a}else{EDGE},6);
+    }else{
+        for &(id,row,title) in fields(page){
             let top=y(row);
-            rounded(d,rect(LEFT,top,WIDTH,51),BTN_BG,0x383838,10);
-            let long=matches!(id,11..=14|21);
-            label(d,rect(LEFT+16,top,if long{148}else{296},51),title,TEXT_COLOR,15,0,false);
+            rounded(d,rect(LEFT,top,WIDTH,52),CARD_BG,CARD_EDGE,10);
+            let long=id==21;
+            label(d,rect(LEFT+16,top,if long{148}else{340},52),title,TEXT_COLOR,14,0,false);
             if id!=15{
-                let (x,w)=if long{(400,342)}else{(655,87)};
+                let (x,w)=if long{(400,WIDTH-192)}else{(LEFT+WIDTH-108,92)};
                 let focus=windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus()==GetDlgItem(h,id);
-                rounded(d,rect(x,top+8,w,35),DARK,if focus{a}else{EDGE},7);
+                rounded(d,rect(x,top+9,w,34),DARK,if focus{a}else{EDGE},7);
             }
         }
-    }
-    if page==1{
-        let n=if field(h,15)=="5"{5}else{3};
-        let height=field(h,16).parse::<i32>().unwrap_or(38).clamp(28,72);
-        let opacity=field(h,19).parse::<u32>().unwrap_or(255).clamp(100,255);
-        let demo=if n==3{vec!["просто","привіт","приємно"]}else{vec!["проте","просто","привіт","приємно","прошу"]};
-        rounded(d,rect(LEFT,100,WIDTH,109),BG_COLOR,EDGE,12);
-        let w=(WIDTH-24)/n;
-        for i in 0..n{
-            let center=i==n/2;
-            let r=rect(LEFT+12+w*i,154-height/2,w-3,height);
-            let c=if center{0x3a3636}else{BTN_BG};
-            let blend=|v:u32|{let mut out=0;for shift in [0,8,16]{out|=((((v>>shift)&255)*opacity+30*(255-opacity))/255)<<shift} out};
-            rounded(d,r,blend(c),blend(c),5);
-            let raw=field(h,20);
-            label(d,r,demo[i as usize],blend(if center{bgr(u32::from_str_radix(&raw,16).unwrap_or(0x99ffcc))}else{TEXT_COLOR}),15,1,true);
+        if page==1{
+            let n=if field(h,15)=="5"{5}else{3};
+            let height=field(h,16).parse::<i32>().unwrap_or(38).clamp(28,72);
+            let opacity=field(h,19).parse::<u32>().unwrap_or(255).clamp(100,255);
+            let demo=if n==3{vec!["просто","привіт","приємно"]}else{vec!["проте","просто","привіт","приємно","прошу"]};
+            rounded(d,rect(LEFT,106,WIDTH,109),SIDE_BG,CARD_EDGE,12);
+            let w=(WIDTH-24)/n;
+            for i in 0..n{
+                let center=i==n/2;
+                let r=rect(LEFT+12+w*i,160-height/2,w-3,height);
+                let c=if center{0x3a3636}else{CARD_BG};
+                let blend=|v:u32|{let mut out=0;for shift in [0,8,16]{out|=((((v>>shift)&255)*opacity+30*(255-opacity))/255)<<shift} out};
+                rounded(d,r,blend(c),blend(c),5);
+                let raw=field(h,20);
+                label(d,r,demo[i as usize],blend(if center{bgr(u32::from_str_radix(&raw,16).unwrap_or(0x99ffcc))}else{TEXT_COLOR}),15,1,true);
+            }
         }
+        let hint=match page{
+            0=>"Найімовірніший варіант з’являється посередині.",
+            1=>"Власний колір можна ввести шістьма цифрами HEX.",
+            2=>"Експорт може містити приватні слова й фрази.",
+            4=>"Назви програм розділяй крапкою з комою, наприклад mail.exe;chat.exe.",
+            _=>"Конфігурацію та словники можна перечитати без перезапуску.",
+        };
+        label(d,rect(LEFT,470,WIDTH,26),hint,SUB,13,0,false);
     }
-    let hint=match page{
-        0=>"Найімовірніший варіант з’являється посередині.",
-        1=>"Власний колір можна ввести шістьма цифрами HEX.",
-        2=>"Експорт може містити приватні слова й фрази.",
-        3=>"Перевірка API не надсилає текст або аудіо. Офлайн: whisper-cli.exe + ggml-base.bin.",
-        4=>"Назви програм розділяй крапкою з комою, наприклад mail.exe;chat.exe.",
-        _=>"Конфігурацію та словники можна перечитати без перезапуску.",
-    };
-    label(d,rect(LEFT,if page==3{426}else{397},WIDTH,24),hint,SUB,12,0,false);
-    fill(d,rect(LEFT,454,WIDTH,1),0x414141);
-    label(d,rect(LEFT,473,256,38),if DIRTY.get(){"Є незбережені зміни"}else{"Зміни діють після збереження"},if DIRTY.get(){a}else{SUB},13,0,false);
-    fill(d,rect(18,454,168,1),0x383838);
+
+    // Bottom footer bar
+    fill(d,rect(LEFT,580,WIDTH,1),CARD_EDGE);
+    label(d,rect(LEFT,592,280,34),if DIRTY.get(){"Є незбережені зміни"}else{"Зміни діють після збереження"},if DIRTY.get(){a}else{SUB},13,0,false);
+    fill(d,rect(18,580,168,1),CARD_EDGE);
 }
+
 pub unsafe fn paint(h:HWND){
     let mut ps:PAINTSTRUCT=std::mem::zeroed();
     let dc=BeginPaint(h,&mut ps);
@@ -167,73 +219,84 @@ pub unsafe fn paint(h:HWND){
     EndPaint(h,&ps);
 }
 
-// DRAWITEMSTRUCT with native Win32 pointer alignment.
 #[repr(C)]
 struct Item{
     kind:u32,id:u32,index:u32,action:u32,state:u32,
     hwnd:HWND,dc:HDC,rect:RECT,data:usize,
 }
+
 pub unsafe fn draw(h:HWND,l:LPARAM){
     let it=&*(l as *const Item);
     let id=it.id as i32;let d=it.dc;let r=it.rect;
     let a=accent(h);
     let text=field(h,id);
     let hover=HOVER.get()==it.hwnd;
-    let bg=if it.state&1!=0{0x505050}else if hover{BTN_HOVER}else{BTN_BG};
+    let bg=if it.state&1!=0{0x44444c}else if hover{BTN_HOVER}else{CARD_BG};
     let focus=it.state&16!=0;
-    let edge=if focus{a}else{0x414141};
+    let edge=if focus{a}else{CARD_EDGE};
     let nav=(200..206).contains(&id);
     let side=nav||id==super::super::MENU_PROFILE as i32;
-    fill(d,r,if side{BG_COLOR}else{BASE});
+    let in_card=matches!(id,32|41|1015|1105|1106);
+    fill(d,r,if side{SIDE_BG}else if in_card{CARD_BG}else{BASE});
     let w=((r.right-r.left) as f32/SCALE.get()).round() as i32;
     let height=((r.bottom-r.top) as f32/SCALE.get()).round() as i32;
     if side{
         let active=nav && PAGE.get()==(id-200) as usize;
         let c=if active{a}else{TEXT_COLOR};
-        let back=if active{0x373531}else if hover{BTN_BG}else{BG_COLOR};
-        rounded(d,r,back,if focus{a}else{back},9);
-        if active{rounded(d,rect(1,11,3,20),a,a,2);}
-        label(d,rect(9,0,26,height),if nav{NAV[(id-200) as usize].0}else{"\u{e77b}"},if active{a}else{SUB},17,2,true);
-        label(d,rect(43,0,w-50,height),&text,c,14,if active{1}else{0},false);
+        let back=if active{0x24332c}else if hover{0x28282c}else{SIDE_BG};
+        let bd=if active{a}else if focus{a}else{back};
+        rounded(d,r,back,bd,9);
+        if active{rounded(d,rect(2,10,3,22),a,a,2);}
+        label(d,rect(10,0,26,height),if nav{NAV[(id-200) as usize].0}else{"\u{e77b}"},if active{a}else{SUB},16,2,true);
+        label(d,rect(44,0,w-50,height),&text,c,14,if active{1}else{0},false);
     }else if (31..=34).contains(&id){
-        rounded(d,r,bg,edge,10);
-        label(d,rect(16,0,w-98,height),&text,TEXT_COLOR,15,0,false);
+        let toggle_bg=if id==32{CARD_BG}else{bg};
+        let toggle_edge=if id==32{CARD_BG}else{edge};
+        rounded(d,r,toggle_bg,toggle_edge,9);
+        label(d,rect(12,0,w-72,height),&text,TEXT_COLOR,if id==32{13}else{14},0,false);
         let on=checked(h,id);
-        let track=if on{a}else{0x656565};
-        rounded(d,rect(w-60,14,44,23),track,track,12);
+        let track=if on{a}else{0x55555c};
+        let ty=(height-22)/2;
+        rounded(d,rect(w-54,ty,44,22),track,track,11);
         let dot=if on{DARK}else{TEXT_COLOR};
-        rounded(d,rect(w-if on{36}else{57},17,17,17),dot,dot,9);
+        rounded(d,rect(w-if on{30}else{51},ty+3,16,16),dot,dot,8);
     }else if (60..65).contains(&id){
         let color=COLORS[(id-60) as usize];
         let active=field(h,20).eq_ignore_ascii_case(&format!("{color:06X}"));
-        fill(d,r,BTN_BG);
+        fill(d,r,CARD_BG);
         rounded(d,rect(3,3,26,26),bgr(color),if hover||focus{TEXT_COLOR}else{bgr(color)},14);
         if active{label(d,r,"\u{e73e}",DARK,14,2,true);}
     }else if id==53 || id==55{
-        fill(d,r,BTN_BG);
+        fill(d,r,CARD_BG);
         let selected=field(h,15)==text;
         rounded(d,r,if selected{a}else{DARK},if selected{a}else{edge},7);
-        label(d,r,&text,if selected{DARK}else{TEXT_COLOR},15,1,true);
+        label(d,r,&text,if selected{DARK}else{TEXT_COLOR},14,1,true);
     }else if id==43{
         if hover||focus{rounded(d,r,BTN_HOVER,edge,8);}
         label(d,r,"\u{e711}",TEXT_COLOR,14,2,true);
     }else if id==40||id==42{
         let primary=id==40;
-        let c=if primary{if hover{0xf1fff0}else{a}}else{bg};
+        let c=if primary{if hover{0xbaffdc}else{a}}else{bg};
         rounded(d,r,c,if primary&&!focus{a}else{edge},9);
-        label(d,r,&text,if primary{DARK}else{TEXT_COLOR},15,1,true);
+        label(d,r,&text,if primary{DARK}else{TEXT_COLOR},14,1,true);
+    }else if matches!(id,41|1015|1105|1106){
+        let c=if hover{0x36363e}else{0x2b2b31};
+        rounded(d,r,c,edge,8);
+        let tint=match id{1015|41=>a,_=>TEXT_COLOR};
+        label(d,rect(8,0,w-16,height),&text,tint,12,1,true);
     }else{
         rounded(d,r,bg,edge,10);
         let tint=match id{1004=>PAUSE_COLOR,1015|41=>AI_COLOR,_=>TEXT_COLOR};
-        label(d,rect(16,0,w-64,height),&text,tint,15,0,false);
+        label(d,rect(16,0,w-64,height),&text,tint,14,0,false);
         label(d,rect(w-44,0,30,height),"\u{e76c}",SUB,13,2,true);
     }
 }
+
 pub unsafe fn refresh(h:HWND){
     InvalidateRect(h,ptr::null(),0);
     let mut c=GetWindow(h,GW_CHILD);
     while c!=0{
-        if GetDlgCtrlID(c)>22{InvalidateRect(c,ptr::null(),0);}
+        if GetDlgCtrlID(c)>24{InvalidateRect(c,ptr::null(),0);}
         c=GetWindow(c,GW_HWNDNEXT);
     }
 }
@@ -242,7 +305,7 @@ pub unsafe fn hover(h:HWND){
     let mut p=POINT{x:0,y:0};
     GetCursorPos(&mut p);
     let mut target=WindowFromPoint(p);
-    if GetParent(target)!=h||GetDlgCtrlID(target)<=22{target=0}
+    if GetParent(target)!=h||GetDlgCtrlID(target)<=24{target=0}
     let last=HOVER.replace(target);
     if last!=target{
         for c in [last,target]{if c!=0{InvalidateRect(c,ptr::null(),0);}}
