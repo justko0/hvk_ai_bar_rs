@@ -7,18 +7,18 @@ pub const W:i32=784;
 pub const H:i32=536;
 pub const NAV:[(&str,&str,&str);7]=[
     ("\u{e765}","Підказки","Вибери, як клавіатура доповнює твої слова."),
-    ("\u{e790}","Вигляд","Зміни вигляд панелі, непрозорість та акцент."),
+    ("\u{e790}","Оформлення","Зміни вигляд панелі та переглянь результат."),
     ("\u{e82d}","Словники","Керуй словниками й пам’яттю поточного профілю."),
-    ("\u{e753}","Gemini AI","Контекстні підказки та основна транскрибація."),
-    ("\u{e720}","Голос і API","Gemini → Groq → Cloudflare → офлайн whisper.cpp."),
+    ("\u{e753}","Gemini","Хмарні підказки доповнюють локальні, коли є вільні місця."),
+    ("\u{e720}","Голос","Gemini → Groq → Cloudflare → офлайн whisper.cpp."),
     ("\u{e72e}","Приватність","Визнач, у яких програмах підказки мають бути вимкнені."),
     ("\u{e713}","Система","Запуск, файли програми та діагностика."),
 ];
-pub const COLORS:[u32;5]=[0x99ffcc,0x60a5fa,0xc084fc,0xfbbf24,0xfb7185];
-pub const BASE:u32=0x1a1414;
-const SUB:u32=0xb8a394;
-const EDGE:u32=0x342d2d;
-const DARK:u32=0x100c0b;
+pub const COLORS:[u32;5]=[0x99ffcc,0x4fc3f7,0xc792ea,0xffbb82,0xff8fa3];
+pub const BASE:u32=0x242424;
+const SUB:u32=0xc1bbb7;
+const EDGE:u32=0x454542;
+const DARK:u32=0x191919;
 thread_local!{
     pub static PAGE:Cell<usize>=const{Cell::new(0)};
     pub static SCALE:Cell<f32>=const{Cell::new(1.0)};
@@ -82,8 +82,8 @@ unsafe fn body(h:HWND,d:HDC){
     let a=accent(h);
     let page=PAGE.get();
     fill(d,rect(0,0,W,H),BASE);
-    fill(d,rect(0,0,204,H),0x120e0e);
-    fill(d,rect(203,0,1,H),0x2d2626);
+    fill(d,rect(0,0,204,H),BG_COLOR);
+    fill(d,rect(203,0,1,H),0x353535);
     rounded(d,rect(20,24,36,36),a,a,10);
     label(d,rect(20,24,36,36),"\u{e765}",DARK,21,2,true);
     label(d,rect(66,18,132,27),"HVK AI Bar",TEXT_COLOR,18,1,false);
