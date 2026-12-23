@@ -14,6 +14,7 @@ fn model(s:&str)->bool{!s.is_empty() && s.len()<100 && s.bytes().all(|b|b.is_asc
 unsafe fn values(h:HWND,mut c:Config)->Result<Config,&'static str>{
     c.gemini_api_key=field(h,11);c.groq_api_key=field(h,13);
     c.gemini_model=field(h,12);c.groq_model=field(h,14);
+    c.cf_account_id=field(h,23);c.cf_api_token=field(h,24);
     if !model(&c.gemini_model)||!model(&c.groq_model){return Err("Перевір назви моделей")}
     let num=|id,lo,hi|field(h,id).parse::<usize>().ok().filter(|v|*v>=lo&&*v<=hi).ok_or("Число поза вказаними межами");
     c.num_suggestions=num(15,3,5)?;
@@ -112,7 +113,7 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
             if !c.offline && (old.offline||c.groq_api_key!=old.groq_api_key) && !c.groq_api_key.is_empty() &&
                 MessageBoxW(h,wide("За натисканням мікрофона запис надсилатиметься до Groq. Дозволити?").as_ptr(),wide("Голос").as_ptr(),MB_YESNO|MB_DEFBUTTON2)!=IDYES{return 0}
             if config::save_config(&c).is_err(){note(h,"Не вдалося записати конфігурацію або ключі");return 0}
-            for (name,before,after) in [("Gemini",&old.gemini_api_key,&c.gemini_api_key),("Groq",&old.groq_api_key,&c.groq_api_key)]{
+            for (name,before,after) in [("Gemini",&old.gemini_api_key,&c.gemini_api_key),("Groq",&old.groq_api_key,&c.groq_api_key),("Cloudflare",&old.cf_api_token,&c.cf_api_token)]{
                 if !before.is_empty() && after.is_empty() && config::vault::store(name,"").is_err(){note(h,"Не вдалося видалити ключ");return 0}
             }
             let _=sh.tx.send(InputEvent::Apply(c));
@@ -135,7 +136,7 @@ fn tab(id:i32)->Option<usize>{
         16|19|20|60..=64=>Some(1),
         1001|1011..=1013|1099=>Some(2),
         11|12|18|1015|41=>Some(3),
-        13|14|22|32=>Some(4),
+        13|14|22|23|24|32|1105|1106=>Some(4),
         21|1103|1004|1017=>Some(5),
         1002|1005|1006|1014|1102|1104=>Some(6),
         _=>None
@@ -177,8 +178,8 @@ unsafe fn build_window(c:Config)->HWND{
     if SetWindowRgn(h,region,0)==0{DeleteObject(region);}
     EDIT_FONT.set(font(15,false,false));BRUSH.set(CreateSolidBrush(0x191919));
     let add=|id:i32,text:&str,x:i32,y:i32,w:i32,height:i32|{
-        let edit=(11..=22).contains(&id);
-        let style=if edit{128|if matches!(id,11|13){32}else{0}}else{11};
+        let edit=(11..=24).contains(&id);
+        let style=if edit{128|if matches!(id,11|13|24){32}else{0}}else{11};
         let ctrl=CreateWindowExW(0,wide(if edit{"EDIT"}else{"BUTTON"}).as_ptr(),wide(text).as_ptr(),
             WS_CHILD|WS_TABSTOP|style|if tab(id).is_none(){WS_VISIBLE}else{0},
             px(x),px(y),px(w),px(height),h,id as isize,inst,ptr::null());
@@ -191,11 +192,18 @@ unsafe fn build_window(c:Config)->HWND{
     add(43,"Закрити",730,18,32,32);
     let data=[c.gemini_api_key,c.gemini_model,c.groq_api_key,c.groq_model,
         c.num_suggestions.to_string(),c.bar_height.to_string(),c.min_prefix.to_string(),
-        c.threshold.to_string(),c.opacity.to_string(),format!("{:06X}",c.accent),c.exclude,c.mic.to_string()];
+        c.threshold.to_string(),c.opacity.to_string(),format!("{:06X}",c.accent),c.exclude,c.mic.to_string(),
+        c.cf_account_id,c.cf_api_token];
     for page in 0..NAV.len(){
         for &(id,row,_) in fields(page){
-            let (x,w)=if matches!(id,11..=14|21){(410,322)}else{(664,70)};
-            add(id,&data[(id-11)as usize],x,y(row)+15,w,22);
+            if page==4{
+                let (x,w)=if id==22{(664,70)}else{(410,322)};
+                let ry=voice_y(row);
+                add(id,&data[(id-11)as usize],x,ry+10,w,22);
+            }else{
+                let (x,w)=if matches!(id,11..=14|21){(410,322)}else{(664,70)};
+                add(id,&data[(id-11)as usize],x,y(row)+15,w,22);
+            }
         }
     }
     for (id,row,label,on) in [
@@ -204,7 +212,8 @@ unsafe fn build_window(c:Config)->HWND{
         (34,4,"Навчатися під час набору",c.learn_enabled),
         (32,0,"Розпізнавати офлайн  ·  whisper.cpp",c.offline)
     ]{
-        let control=add(id,label,LEFT,y(row),WIDTH,51);
+        let (tw,ty,th)=if id==32{(312,voice_y(0),40)}else{(WIDTH,y(row),51)};
+        let control=add(id,label,LEFT,ty,tw,th);
         SetWindowLongPtrW(control,GWLP_USERDATA,on as isize);
     }
     add(53,"3",636,y(0)+8,50,35);add(55,"5",692,y(0)+8,50,35);
@@ -222,6 +231,8 @@ unsafe fn build_window(c:Config)->HWND{
         (MENU_RELOAD,3,"Перечитати параметри та словники"),(1102,4,"Діагностика"),
     ]{add(id as i32,label,LEFT,y(row),if id==1102{250}else{WIDTH},51);}
     add(1104,"Збірки на GitHub",LEFT+260,y(4),WIDTH-260,51);
+    add(1105,"Встановити офлайн-голос",LEFT,340,256,42);
+    add(1106,"Статистика квот голосу",LEFT+268,340,WIDTH-268,42);
     add(42,"Скасувати",504,473,113,39);add(40,"Зберегти",628,473,128,39);
     switch(h,if PAUSED.get(){5}else{0});
     DIRTY.set(false);
@@ -264,7 +275,7 @@ fn native_dialog_roundtrip(){
         assert_ne!(h,0);
         for id in (11..=22).chain(31..=34).chain(40..=42){assert_ne!(GetDlgItem(h,id),0,"field {id}");}
         for id in [11,13]{assert_ne!(GetWindowLongW(GetDlgItem(h,id),GWL_STYLE)&32,0);}
-        for id in [1001,1002,1004,1005,1006,1011,1012,1013,1014,1015,1016,1017,1099,1102,1103,1104]{
+        for id in [1001,1002,1004,1005,1006,1011,1012,1013,1014,1015,1016,1017,1099,1102,1103,1104,1105,1106]{
             assert_ne!(GetDlgItem(h,id),0,"command {id}");
         }
         for page in 0..7{

@@ -27,6 +27,8 @@ pub struct Config {
     pub profile: String,
     pub groq_api_key: String,
     pub groq_model: String,
+    pub cf_account_id: String,
+    pub cf_api_token: String,
     pub gemini_enabled: bool,
     pub gemini_api_key: String,
     pub gemini_model: String,
@@ -45,6 +47,8 @@ impl Default for Config {
             profile: "personal".into(),
             groq_api_key: String::new(),
             groq_model: "whisper-large-v3-turbo".into(),
+            cf_account_id: String::new(),
+            cf_api_token: String::new(),
             gemini_enabled: false,
             gemini_api_key: String::new(),
             gemini_model: "gemini-3.5-flash-lite".to_string(),
@@ -102,6 +106,7 @@ pub fn load_config() -> Config {
     let mut cfg = Config::default();
     cfg.gemini_api_key=vault::read("Gemini");
     cfg.groq_api_key=vault::read("Groq");
+    cfg.cf_api_token=vault::read("Cloudflare");
     let mut legacy=false;
     let path = config_path();
     let Ok(raw) = fs::read_to_string(&path) else {
@@ -139,6 +144,8 @@ pub fn load_config() -> Config {
             "profile" if val=="work" => cfg.profile=val.into(),
             "groq_api_key" if !val.is_empty()=>{legacy=true;cfg.groq_api_key=val.into();},
             "groq_model" if !val.is_empty() => cfg.groq_model=val.into(),
+            "cf_account_id" => cfg.cf_account_id = val.into(),
+            "cf_api_token" if !val.is_empty() => { legacy = true; cfg.cf_api_token = val.into(); },
             "gemini_enabled" => cfg.gemini_enabled = val == "1",
             "gemini_api_key" if !val.is_empty()=>{legacy=true;cfg.gemini_api_key=val.into();},
             "gemini_model" if !val.is_empty() => cfg.gemini_model = val.to_string(),
@@ -165,12 +172,12 @@ pub fn load_config() -> Config {
 }
 
 pub fn save_config(cfg: &Config) -> std::io::Result<()> {
-    for (name,key) in [("Groq",&cfg.groq_api_key),("Gemini",&cfg.gemini_api_key)] {
+    for (name,key) in [("Groq",&cfg.groq_api_key),("Gemini",&cfg.gemini_api_key),("Cloudflare",&cfg.cf_api_token)] {
         if !key.is_empty() && vault::read(name)!=*key {vault::store(name,key)?;}
     }
     let content = format!(
         "[SETTINGS]\n\
-offline = {}\nexclude = {}\nthreshold = {}\nopacity = {}\naccent = {:06x}\nmic = {}\ncorrections = {}\nmin_prefix = {}\nprofile = {}\ngroq_model = {}\n\
+offline = {}\nexclude = {}\nthreshold = {}\nopacity = {}\naccent = {:06x}\nmic = {}\ncorrections = {}\nmin_prefix = {}\nprofile = {}\ngroq_model = {}\ncf_account_id = {}\n\
 gemini_enabled = {}\n\
 gemini_model = {}\n\
 ua_dict_path = {}\n\
@@ -179,7 +186,7 @@ bar_height = {}\n\
 num_suggestions = {}\n\
 learn_enabled = {}\n\
 smart_punct = {}\n",
-        cfg.offline as u8,cfg.exclude,cfg.threshold,cfg.opacity,cfg.accent,cfg.mic,cfg.corrections as u8,cfg.min_prefix,cfg.profile,cfg.groq_model,
+        cfg.offline as u8,cfg.exclude,cfg.threshold,cfg.opacity,cfg.accent,cfg.mic,cfg.corrections as u8,cfg.min_prefix,cfg.profile,cfg.groq_model,cfg.cf_account_id,
         u8::from(cfg.gemini_enabled),
         cfg.gemini_model,
         cfg.ua_dict_path,

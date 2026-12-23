@@ -119,8 +119,8 @@ impl AiClient {
                     .send_json(payload);
                 if let Err(ref error)=response{
                     let code=match error{ureq::Error::Status(n,_)=>*n,_=>0};
-                    client.pause.store(now+if code==429{60}else{10},Ordering::Release);
-                    if let Ok(mut s)=client.status.lock(){*s=match code{429=>"Ліміт Gemini — пауза 60 с".into(),0=>"Gemini недоступний".into(),_=>format!("Gemini HTTP {code}")}}
+                    client.pause.store(now+if code==429{60}else if code==0{5}else{15},Ordering::Release);
+                    if let Ok(mut s)=client.status.lock(){*s=match code{429=>"Ліміт Gemini — пауза 60 с".into(),0=>"Тимчасово немає зв'язку з Gemini (повтор за 5 с)".into(),_=>format!("Gemini HTTP {code}")}}
                     return
                 }
                 if let Ok(resp)=response {

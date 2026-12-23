@@ -10,7 +10,7 @@ pub const NAV:[(&str,&str,&str);7]=[
     ("\u{e790}","Оформлення","Зміни вигляд панелі та переглянь результат."),
     ("\u{e82d}","Словники","Керуй словниками й пам’яттю поточного профілю."),
     ("\u{e753}","Gemini","Хмарні підказки доповнюють локальні, коли є вільні місця."),
-    ("\u{e720}","Голос","Обери локальне розпізнавання або хмарний сервіс Groq."),
+    ("\u{e720}","Голос","Gemini → Groq → Cloudflare → офлайн whisper.cpp."),
     ("\u{e72e}","Приватність","Визнач, у яких програмах підказки мають бути вимкнені."),
     ("\u{e713}","Система","Запуск, файли програми та діагностика."),
 ];
@@ -65,13 +65,14 @@ unsafe fn label(dc:HDC,mut r:RECT,s:&str,c:u32,size:i32,weight:u8,center:bool){
 pub const LEFT:i32=232;
 pub const WIDTH:i32=524;
 pub fn y(i:i32)->i32{100+i*58}
+pub fn voice_y(i:i32)->i32{100+i*48}
 
 pub fn fields(page:usize)->&'static [(i32,i32,&'static str)]{
     match page{
         0=>&[(15,0,"Кількість підказок"),(17,1,"Починати з літер  ·  1–4")],
         1=>&[(16,2,"Висота панелі  ·  28–72 пкс"),(19,3,"Непрозорість  ·  100–255"),(20,4,"Акцент  ·  HEX")],
         3=>&[(11,0,"Ключ Gemini"),(12,1,"Модель"),(18,2,"Поріг для Gemini  ·  0–100 %")],
-        4=>&[(22,1,"Мікрофон  ·  0 автоматично"),(13,2,"Ключ Groq"),(14,3,"Модель")],
+        4=>&[(22,0,"Мікрофон"),(13,1,"Ключ Groq"),(14,2,"Модель Groq"),(23,3,"CF Account ID"),(24,4,"CF API Token")],
         5=>&[(21,1,"Винятки")],
         _=>&[]
     }
@@ -91,14 +92,29 @@ unsafe fn body(h:HWND,d:HDC){
     label(d,rect(LEFT,20,440,35),NAV[page].1,TEXT_COLOR,25,1,false);
     label(d,rect(LEFT,58,WIDTH,22),NAV[page].2,SUB,14,0,false);
     for &(id,row,title) in fields(page){
-        let top=y(row);
-        rounded(d,rect(LEFT,top,WIDTH,51),BTN_BG,0x383838,10);
-        let long=matches!(id,11..=14|21);
-        label(d,rect(LEFT+16,top,if long{148}else{296},51),title,TEXT_COLOR,15,0,false);
-        if id!=15{
-            let (x,w)=if long{(400,342)}else{(655,87)};
-            let focus=windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus()==GetDlgItem(h,id);
-            rounded(d,rect(x,top+8,w,35),DARK,if focus{a}else{EDGE},7);
+        if page==4{
+            let top=voice_y(row);
+            if id==22{
+                rounded(d,rect(LEFT+320,top,WIDTH-320,40),BTN_BG,0x383838,10);
+                label(d,rect(LEFT+332,top,92,40),title,TEXT_COLOR,14,0,false);
+                let focus=windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus()==GetDlgItem(h,id);
+                rounded(d,rect(655,top+5,87,30),DARK,if focus{a}else{EDGE},7);
+            }else{
+                rounded(d,rect(LEFT,top,WIDTH,40),BTN_BG,0x383838,10);
+                label(d,rect(LEFT+16,top,148,40),title,TEXT_COLOR,14,0,false);
+                let focus=windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus()==GetDlgItem(h,id);
+                rounded(d,rect(400,top+5,342,30),DARK,if focus{a}else{EDGE},7);
+            }
+        }else{
+            let top=y(row);
+            rounded(d,rect(LEFT,top,WIDTH,51),BTN_BG,0x383838,10);
+            let long=matches!(id,11..=14|21);
+            label(d,rect(LEFT+16,top,if long{148}else{296},51),title,TEXT_COLOR,15,0,false);
+            if id!=15{
+                let (x,w)=if long{(400,342)}else{(655,87)};
+                let focus=windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus()==GetDlgItem(h,id);
+                rounded(d,rect(x,top+8,w,35),DARK,if focus{a}else{EDGE},7);
+            }
         }
     }
     if page==1{

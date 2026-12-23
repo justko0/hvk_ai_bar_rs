@@ -959,10 +959,27 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
                         let _ = sh.tx.send(InputEvent::Space);
                     }
                     VK_RETURN => {
+                        if sh.voice.is_recording() {
+                            trigger_voice_stop(&sh);
+                            return 1;
+                        }
                         let _ = sh.tx.send(InputEvent::Enter);
                     }
+                    VK_ESCAPE => {
+                        if sh.voice.is_recording() {
+                            sh.voice.cancel();
+                            sh.voice_target.store(0, Ordering::Release);
+                            if let Ok(mut ui) = sh.ui.lock() {
+                                ui.recording = false;
+                            }
+                            set_status(&sh, Some("Запис скасовано".into()), 2);
+                            return 1;
+                        }
+                        sh.voice_target.store(0, Ordering::Release);
+                        let _ = sh.tx.send(InputEvent::Nav);
+                    }
                     VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END | VK_PRIOR
-                    | VK_NEXT | VK_ESCAPE | VK_TAB | VK_DELETE => {
+                    | VK_NEXT | VK_TAB | VK_DELETE => {
                         sh.voice_target.store(0,Ordering::Release);
                         let _ = sh.tx.send(InputEvent::Nav);
                     }
@@ -1350,6 +1367,85 @@ fn spawn_download_and_reload(sh: Arc<AppShared>) {
     });
 }
 
+fn trigger_voice_stop(sh: &Arc<Shared>) {
+    if !sh.voice.is_recording() {
+        return;
+    }
+    let (voice_cfg, exclude) = sh
+        .cfg
+        .lock()
+        .map(|c| {
+            (
+                voice::VoiceConfig {
+                    offline: c.offline,
+                    gemini_api_key: c.gemini_api_key.clone(),
+                    gemini_model: c.gemini_model.clone(),
+                    groq_api_key: c.groq_api_key.clone(),
+                    groq_model: c.groq_model.clone(),
+                    cf_account_id: c.cf_account_id.clone(),
+                    cf_api_token: c.cf_api_token.clone(),
+                },
+                c.exclude.clone(),
+            )
+        })
+        .unwrap_or_else(|_| {
+            (
+                voice::VoiceConfig {
+                    offline: true,
+                    gemini_api_key: String::new(),
+                    gemini_model: String::new(),
+                    groq_api_key: String::new(),
+                    groq_model: String::new(),
+                    cf_account_id: String::new(),
+                    cf_api_token: String::new(),
+                },
+                String::new(),
+            )
+        });
+    if let Ok(mut ui) = sh.ui.lock() {
+        ui.recording = false;
+    }
+    set_status(sh, Some("Розпізнавання...".into()), 15);
+    let lang = sh.ui.lock().map(|u| u.lang).unwrap_or(Lang::Uk);
+    let sh_cb = Arc::clone(sh);
+    let target = sh.voice_target.load(Ordering::Acquire);
+    let page = sh.voice_page.load(Ordering::Acquire);
+    let check = Arc::clone(sh);
+    let excluded = exclude.clone();
+    let valid = move || {
+        target != 0
+            && (page == 0 || focus::page(target) == page)
+            && check.voice_target.load(Ordering::Acquire) == target
+            && !check.suspended.load(Ordering::Acquire)
+            && focus::allowed(target, &excluded)
+            && privacy::Guard::new().allowed()
+            && focus::current() == target
+    };
+    sh.voice.stop_and_transcribe(voice_cfg, lang, valid, move |res| match res {
+        Ok(text) => {
+            if target == 0
+                || (page != 0 && focus::page(target) != page)
+                || target != sh_cb.voice_target.load(Ordering::Acquire)
+                || sh_cb.suspended.load(Ordering::Acquire)
+                || !focus::allowed(target, &exclude)
+                || !privacy::Guard::new().allowed()
+                || target != focus::current()
+            {
+                set_status(&sh_cb, Some("Вставлення скасовано — змінився фокус".into()), 4);
+                return;
+            }
+            if !paste_text_instantly(&format!("{text} "), 0) {
+                set_status(&sh_cb, Some("Windows не підтвердила вставлення".into()), 4);
+                return;
+            }
+            set_status(&sh_cb, None, 0);
+        }
+        Err(err) => {
+            set_status(&sh_cb, Some(err), 4);
+        }
+    });
+}
+
 unsafe fn run_menu_command(hwnd:HWND,sh:&Arc<AppShared>,cmd:u32){
     let cfg=sh.cfg.lock().unwrap_or_else(|e|e.into_inner()).clone();
     let enabled=cfg.gemini_enabled;
@@ -1374,6 +1470,29 @@ unsafe fn run_menu_command(hwnd:HWND,sh:&Arc<AppShared>,cmd:u32){
             set_status(sh,Some(if was{"Підказки відновлено"}else{"Інкогніто"}.into()),3);
         }
         1104=>{let _=Command::new("explorer.exe").arg("https://github.com/justko0/hvk_ai_bar_rs/actions").spawn();}
+        1105=>{
+            if sh.dl_busy.swap(true, Ordering::AcqRel) {
+                set_status(sh, Some("Встановлення вже триває".into()), 3);
+                return;
+            }
+            let bg = Arc::clone(sh);
+            std::thread::spawn(move || {
+                set_status(&bg, Some("Встановлення офлайн-голосу...".into()), 60);
+                let cb_bg = Arc::clone(&bg);
+                let res = voice::install_offline_whisper(move |msg| {
+                    set_status(&cb_bg, Some(msg.to_string()), 60);
+                });
+                bg.dl_busy.store(false, Ordering::Release);
+                match res {
+                    Ok(()) => set_status(&bg, Some("Офлайн-голос встановлено".into()), 5),
+                    Err(e) => set_status(&bg, Some(e), 8),
+                }
+            });
+        }
+        1106=>{
+            let msg = voice::stats_summary();
+            MessageBoxW(hwnd, wide(&msg).as_ptr(), wide("Статистика квот голосу").as_ptr(), 0);
+        }
         GEMINI => {
             if enabled || MessageBoxW(hwnd, wide("Коли навчання активне й локальних підказок бракує, до Google надсилатиметься до 8 останніх слів поточного речення. Можлива оплата за тарифом API. Увімкнути?").as_ptr(), wide("Gemini").as_ptr(), MB_YESNO | MB_ICONQUESTION) == IDYES {
                 let _ = sh.tx.send(InputEvent::ToggleGemini);
@@ -1663,41 +1782,51 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 Hit::Mic => {
                     if sh.suspended.load(Ordering::Acquire){return 0}
-                    let (api_key, model,offline,mic,exclude) = sh
+                    let (voice_cfg, mic, exclude) = sh
                         .cfg
                         .lock()
-                        .map(|c| (c.groq_api_key.clone(), c.groq_model.clone(),c.offline,c.mic,c.exclude.clone()))
-                        .unwrap_or_default();
-                    if !offline && api_key.trim().is_empty() {
-                        set_status(sh, Some("Додай ключ Groq у налаштуваннях".into()), 5);
-                    } else if sh.voice.is_recording() {
-                        if let Ok(mut ui) = sh.ui.lock() {
-                            ui.recording = false;
-                        }
-                        set_status(sh, Some("Розпізнавання...".into()), 15);
-                        let lang = sh.ui.lock().map(|u| u.lang).unwrap_or(Lang::Uk);
-                        let sh_cb = Arc::clone(sh);
-                        let target=sh.voice_target.load(Ordering::Acquire);
-                        let page=sh.voice_page.load(Ordering::Acquire);
-                        let check=Arc::clone(sh);
-                        let excluded=exclude.clone();
-                        let valid=move||target!=0 && (page==0||focus::page(target)==page) && check.voice_target.load(Ordering::Acquire)==target
-                            && !check.suspended.load(Ordering::Acquire) && focus::allowed(target,&excluded)
-                            && privacy::Guard::new().allowed() && focus::current()==target;
-                        sh.voice.stop_and_transcribe(offline,api_key,model,lang,valid,move |res| {
-                            match res {
-                                Ok(text) => {
-                                    if target==0 || (page!=0&&focus::page(target)!=page) || target!=sh_cb.voice_target.load(Ordering::Acquire)||sh_cb.suspended.load(Ordering::Acquire)||!focus::allowed(target,&exclude)||!privacy::Guard::new().allowed()||target!=focus::current(){
-                                        set_status(&sh_cb,Some("Вставлення скасовано — змінився фокус".into()),4);return
-                                    }
-                                    if !paste_text_instantly(&format!("{text} "),0){set_status(&sh_cb,Some("Windows не підтвердила вставлення".into()),4);return}
-                                    set_status(&sh_cb, None, 0);
-                                }
-                                Err(err) => {
-                                    set_status(&sh_cb, Some(err), 4);
-                                }
-                            }
+                        .map(|c| {
+                            (
+                                voice::VoiceConfig {
+                                    offline: c.offline,
+                                    gemini_api_key: c.gemini_api_key.clone(),
+                                    gemini_model: c.gemini_model.clone(),
+                                    groq_api_key: c.groq_api_key.clone(),
+                                    groq_model: c.groq_model.clone(),
+                                    cf_account_id: c.cf_account_id.clone(),
+                                    cf_api_token: c.cf_api_token.clone(),
+                                },
+                                c.mic,
+                                c.exclude.clone(),
+                            )
+                        })
+                        .unwrap_or_else(|_| {
+                            (
+                                voice::VoiceConfig {
+                                    offline: true,
+                                    gemini_api_key: String::new(),
+                                    gemini_model: String::new(),
+                                    groq_api_key: String::new(),
+                                    groq_model: String::new(),
+                                    cf_account_id: String::new(),
+                                    cf_api_token: String::new(),
+                                },
+                                0,
+                                String::new(),
+                            )
                         });
+                    let has_cloud = !voice_cfg.gemini_api_key.trim().is_empty()
+                        || !voice_cfg.groq_api_key.trim().is_empty()
+                        || (!voice_cfg.cf_account_id.trim().is_empty()
+                            && !voice_cfg.cf_api_token.trim().is_empty());
+                    if !voice_cfg.offline && !has_cloud && !voice::is_offline_ready() {
+                        set_status(
+                            sh,
+                            Some("Додай ключ Gemini, Groq або Cloudflare (або встанови офлайн-голос)".into()),
+                            5,
+                        );
+                    } else if sh.voice.is_recording() {
+                        trigger_voice_stop(sh);
                     } else {
                         let target=focus::current();
                         if !focus::allowed(target,&exclude){set_status(sh,Some("Недоступно в цьому вікні".into()),3);return 0}
