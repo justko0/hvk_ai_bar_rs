@@ -3,6 +3,7 @@
 use windows_sys::Win32::UI::WindowsAndMessaging::{WS_EX_LAYERED,SetLayeredWindowAttributes,LWA_ALPHA};
 #[path = "privacy.rs"]
 mod privacy;
+use crate::voice;
 use std::collections::HashSet;
 use std::process::Command;
 use std::ptr;
@@ -1367,7 +1368,7 @@ fn spawn_download_and_reload(sh: Arc<AppShared>) {
     });
 }
 
-fn trigger_voice_stop(sh: &Arc<Shared>) {
+fn trigger_voice_stop(sh: &Arc<AppShared>) {
     if !sh.voice.is_recording() {
         return;
     }
