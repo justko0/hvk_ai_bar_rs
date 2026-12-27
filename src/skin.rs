@@ -188,6 +188,7 @@ unsafe fn body(h:HWND,d:HDC){
                 rounded(d,rect(x,top+9,w,34),DARK,if focus{a}else{EDGE},7);
             }
         }
+        if page==6{let tier=field(h,28);let size=match tier.as_str(){"tiny"=>"31 МБ","small"=>"488 МБ","medium"=>"539 МБ",_=>"60 МБ"};let ready=voice::model_ready(&tier);label(d,rect(LEFT+405,y(3)+9,108,34),&format!("{size} {}",if ready{"✓"}else{"↓"}),if ready{a}else{SUB},12,1,true);}
         if page==1{
             let n=if field(h,15)=="5"{5}else{3};
             let height=field(h,16).parse::<i32>().unwrap_or(38).clamp(28,72);

@@ -53,8 +53,10 @@ fn test(name:&str,key:&str,model:&str)->String{
     format!("{name} — {result}")
 }
 
+const WM_OFFLINE_INSTALLED:u32=WM_APP+51;
 unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
     match msg{
+        WM_OFFLINE_INSTALLED=>{let tier=["tiny","base","small","medium"].get(w).copied().unwrap_or("base");SetWindowTextW(GetDlgItem(h,28),wide(tier).as_ptr());SetWindowLongPtrW(GetDlgItem(h,32),GWLP_USERDATA,1);refresh(h);return 0;}
         WM_PAINT=>{paint(h);return 0}
         WM_ERASEBKGND=>return 1,
         WM_DRAWITEM=>{if l!=0{draw(h,l);}return 1}
@@ -63,7 +65,7 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
             SetBkColor(w as isize,0x121214);
             return BRUSH.get()
         }
-        WM_TIMER=>{hover(h);if PAGE.get()==6{if let Some(sh)=SHARED.get(){if sh.dl_busy.load(Ordering::Acquire){let msg=sh.ui.lock().ok().and_then(|u|u.status.as_ref().map(|(s,_)|s.clone())).unwrap_or_default();let b=GetDlgItem(h,1105);if field(h,1105)!=msg{SetWindowTextW(b,wide(&msg).as_ptr());InvalidateRect(b,ptr::null(),0);}}else if field(h,1105)!="Завантажити вибрану модель"{let b=GetDlgItem(h,1105);SetWindowTextW(b,wide("Завантажити вибрану модель").as_ptr());InvalidateRect(b,ptr::null(),0);}}}return 0}
+        WM_TIMER=>{hover(h);if PAGE.get()==6{if let Some(sh)=SHARED.get(){if sh.dl_busy.load(Ordering::Acquire){let msg=sh.ui.lock().ok().and_then(|u|u.status.as_ref().map(|(s,_)|s.clone())).unwrap_or_default();let b=GetDlgItem(h,1105);if field(h,1105)!=msg{SetWindowTextW(b,wide(&msg).as_ptr());InvalidateRect(b,ptr::null(),0);}}else if field(h,1105)!="Встановити й увімкнути"{let b=GetDlgItem(h,1105);SetWindowTextW(b,wide("Встановити й увімкнути").as_ptr());InvalidateRect(b,ptr::null(),0);}}}return 0}
         WM_LBUTTONDOWN if ((l>>16)&65535)<px(80) as isize=>{
             SendMessageW(h,WM_NCLBUTTONDOWN,2,0);return 0
         }
@@ -113,9 +115,13 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
         if (80..=83).contains(&id){let tier=["tiny","base","small","medium"][(id-80) as usize];SetWindowTextW(GetDlgItem(h,28),wide(tier).as_ptr());DIRTY.set(true);refresh(h);return 0;}
         if id==1105{
             let Some(sh)=SHARED.get() else{return 0};
-            if sh.dl_busy.swap(true,Ordering::AcqRel){note(h,"Завантаження вже триває");return 0;}
+            if sh.dl_busy.swap(true,Ordering::AcqRel){crate::voice::cancel_download();set_status(sh,Some("Скасування завантаження…".into()),60);return 0;}
             let tier=field(h,28).to_lowercase();if !["tiny","base","small","medium"].contains(&tier.as_str()){sh.dl_busy.store(false,Ordering::Release);note(h,"Вибери модель");return 0;}
-            let bg=sh.clone();thread::spawn(move||{let result=crate::voice::install_offline_whisper(&tier,|msg|set_status(&bg,Some(msg.to_string()),60));bg.dl_busy.store(false,Ordering::Release);match result{Ok(())=>{note(0,"Модель завантажено. Збережи параметри, щоб використовувати її.");set_status(&bg,Some("Офлайн-модель готова".into()),5);},Err(e)=>note(0,&e)}});return 0;
+            let bg=sh.clone();thread::spawn(move||{
+                let result=crate::voice::install_offline_whisper(&tier,|msg|set_status(&bg,Some(msg.to_string()),60));
+                let result=result.and_then(|_|{let mut cfg=bg.cfg.lock().unwrap_or_else(|e|e.into_inner()).clone();cfg.voice_model=tier.clone();cfg.offline=true;config::save_config(&cfg).map_err(|e|format!("Модель готова, але не вдалося зберегти параметри: {e}"))?;let _=bg.tx.send(InputEvent::Apply(cfg));Ok(())});
+                bg.dl_busy.store(false,Ordering::Release);match result{Ok(())=>{let index=["tiny","base","small","medium"].iter().position(|v|*v==tier.as_str()).unwrap_or(1);if IsWindow(h)!=0{PostMessageW(h,WM_OFFLINE_INSTALLED,index,0);}note(0,"Готово! Офлайн-голос увімкнено. Gemini та API-ключі збережено.");set_status(&bg,Some("Офлайн-модель готова".into()),5);},Err(e)=>note(0,&e)}
+            });return 0;
         }
         if id>=1000{
             if PAUSED.get() && !matches!(id,1103|1102){note(h,"Спершу вимкни інкогніто в розділі «Приватність».");return 0}
@@ -205,8 +211,8 @@ unsafe fn build_window(c:Config)->HWND{
     let mut anchor:RECT=std::mem::zeroed();
     let attached=SHARED.get().is_some_and(|sh|GetWindowRect(sh.bar_hwnd.load(Ordering::Acquire),&mut anchor)!=0);
     let x=if attached{(anchor.left-px(W)-8).clamp(work.left,(work.right-px(W)).max(work.left))}else{work.left+(work.right-work.left-px(W))/2};
-    let y=if attached{(anchor.top-px(H)-8).clamp(work.top,(work.bottom-px(H)).max(work.top))}else{work.top+(work.bottom-work.top-px(H))/2};
-    SetWindowPos(h,HWND_TOPMOST,x,y,px(W),px(H),SWP_NOACTIVATE);
+    let anchor_y=if attached{(anchor.top-px(H)-8).clamp(work.top,(work.bottom-px(H)).max(work.top))}else{work.top+(work.bottom-work.top-px(H))/2};
+    SetWindowPos(h,HWND_TOPMOST,x,anchor_y,px(W),px(H),SWP_NOACTIVATE);
     let region=CreateRoundRectRgn(0,0,px(W)+1,px(H)+1,px(28),px(28));
     if SetWindowRgn(h,region,0)==0{DeleteObject(region);}
     EDIT_FONT.set(font(15,false,false));BRUSH.set(CreateSolidBrush(0x121214));
@@ -284,7 +290,7 @@ unsafe fn build_window(c:Config)->HWND{
         add(id as i32,label,bx,by,bw,bh);
     }}
     add(1104,"Збірки на GitHub",LEFT+260,y(4),WIDTH-260,51);
-    add(1105,"Завантажити вибрану модель",LEFT,542,260,30);
+    add(1105,"Встановити й увімкнути",LEFT,542,260,30);
     add(70,"−",LEFT+WIDTH-206,y(0)+10,40,32);add(71,"+",LEFT+WIDTH-160,y(0)+10,40,32);
     add(72,"Мікрофони",LEFT+268,542,165,30);add(73,"Записи WAV",LEFT+440,542,184,30);
     for (i,tier) in ["tiny","base","small","medium"].iter().enumerate(){add(80+i as i32,tier,LEFT+16+94*i as i32,y(3)+10,88,32);}

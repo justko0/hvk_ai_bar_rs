@@ -81,6 +81,11 @@ pub fn model_name(tier:&str)->(&'static str,&'static str) { match tier {
     "medium"=>("ggml-medium-q5_0.bin","19fea4b380c3a618ec4723c3eef2eb785ffba0d0538cf43f8f235e7b3b34220f"),
     _=>("ggml-base-q5_1.bin","422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898"),
 } }
+pub fn model_ready(tier:&str)->bool{whisper_dir().ok().is_some_and(|root|root.join("whisper-cli.exe").is_file()&&(root.join(model_name(tier).0).is_file()||tier=="base"&&root.join("ggml-base.bin").is_file()))}
+static CANCEL_DOWNLOAD:AtomicBool=AtomicBool::new(false);
+pub fn cancel_download(){CANCEL_DOWNLOAD.store(true,Ordering::Release);}
+fn cancelled()->Result<(),String>{if CANCEL_DOWNLOAD.load(Ordering::Acquire){Err("Завантаження скасовано; частковий файл збережено".into())}else{Ok(())}}
+fn file_hash(path:&Path)->Result<String,String>{let mut f=fs::File::open(path).map_err(|e|e.to_string())?;let mut hash=Sha256::new();let mut b=[0u8;65536];loop{let n=f.read(&mut b).map_err(|e|e.to_string())?;if n==0{break;}hash.update(&b[..n]);}Ok(format!("{:x}",hash.finalize()))}
 pub fn is_offline_ready() -> bool {
     let Ok(root) = whisper_dir() else { return false };
     root.join("whisper-cli.exe").is_file() && (root.join("ggml-base.bin").is_file()||["tiny","base","small","medium"].iter().any(|tier|root.join(model_name(tier).0).is_file()))
@@ -117,6 +122,7 @@ pub fn whisper_dir() -> Result<PathBuf, String> {
 
 pub fn install_offline_whisper(tier:&str, on_progress: impl Fn(&str)) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
+    CANCEL_DOWNLOAD.store(false,Ordering::Release);
     let dir = whisper_dir()?;
     fs::create_dir_all(&dir).map_err(|e| format!("Не вдалося створити папку whisper: {e}"))?;
 
@@ -131,8 +137,7 @@ pub fn install_offline_whisper(tier:&str, on_progress: impl Fn(&str)) -> Result<
             .redirects(10)
             .timeout(Duration::from_secs(180))
             .build();
-        let release:Value=agent.get("https://api.github.com/repos/ggml-org/whisper.cpp/releases/tags/b5454").set("User-Agent","HVK_AI_Bar/1.0").call().map_err(|e|format!("GitHub release: {e}"))?.into_json().map_err(|e|e.to_string())?;
-        let expected=release["assets"].as_array().and_then(|a|a.iter().find(|v|v["name"].as_str()==Some("whisper-bin-x64.zip"))).and_then(|v|v["digest"].as_str()).and_then(|s|s.strip_prefix("sha256:")).ok_or("Немає контрольної суми офіційного whisper.cpp")?;
+        let expected="6ba69e3482d7826214f90a6a9c84ca07782aec1e1d0c6a7c30c994fd5d816ccb";
         let urls = ["https://github.com/ggml-org/whisper.cpp/releases/download/b5454/whisper-bin-x64.zip"];
         let mut downloaded = false;
         let mut last_err = String::new();
@@ -145,7 +150,7 @@ pub fn install_offline_whisper(tier:&str, on_progress: impl Fn(&str)) -> Result<
                 Ok(resp) => {
                     let mut reader = resp.into_reader();
                     let mut out = fs::File::create(&zip_path).map_err(|e| e.to_string())?;
-                    if let Err(e) = std::io::copy(&mut reader, &mut out) {
+                    if let Err(e) = std::io::copy(&mut reader.by_ref().take(16*1024*1024), &mut out) {
                         last_err = e.to_string();
                         drop(out);
                         let _ = fs::remove_file(&zip_path);
@@ -166,16 +171,17 @@ pub fn install_offline_whisper(tier:&str, on_progress: impl Fn(&str)) -> Result<
         let mut file=fs::File::open(&zip_path).map_err(|e|e.to_string())?;let mut digest=Sha256::new();let mut buf=[0u8;65536];
         loop{let n=file.read(&mut buf).map_err(|e|e.to_string())?;if n==0{break;}digest.update(&buf[..n]);}drop(file);
         if format!("{:x}",digest.finalize())!=expected{let _=fs::remove_file(&zip_path);return Err("SHA-256 архіву whisper.cpp не збігається".into());}
+        cancelled()?;
         on_progress("Розпакування whisper.cpp…");
         let zip_s = zip_path.to_string_lossy().replace('\'', "''");
         let dir_s = dir.to_string_lossy().replace('\'', "''");
         let ps = format!(
-            "Expand-Archive -LiteralPath '{zip_s}' -DestinationPath '{dir_s}' -Force; \
+            "$ErrorActionPreference = 'Stop'; Expand-Archive -LiteralPath '{zip_s}' -DestinationPath '{dir_s}' -Force; \
              Get-ChildItem -LiteralPath '{dir_s}' -Recurse -File | Where-Object {{ $_.DirectoryName -ne '{dir_s}' -and ($_.Extension -eq '.exe' -or $_.Extension -eq '.dll') }} | Move-Item -Destination '{dir_s}' -Force"
         );
         let status = std::process::Command::new("powershell")
             .creation_flags(0x08000000)
-            .args(["-NoProfile", "-Command", &ps])
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
             .status()
             .map_err(|e| format!("Помилка розпакування: {e}"))?;
         let _ = fs::remove_file(&zip_path);
@@ -184,25 +190,26 @@ pub fn install_offline_whisper(tier:&str, on_progress: impl Fn(&str)) -> Result<
         }
     }
 
-    if !model.is_file() {
-        on_progress(&format!("Завантаження моделі {name}…"));
-        let agent = ureq::AgentBuilder::new()
-            .redirects(10)
-            .timeout(Duration::from_secs(300))
-            .build();
-        let resp = agent
-            .get(&format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{name}"))
-            .set("User-Agent", "HVK_AI_Bar/1.0")
-            .call()
-            .map_err(|e| format!("Не вдалося завантажити ggml-base.bin: {e}"))?;
-        let tmp = model.with_extension("bin.tmp");
-        let mut reader = resp.into_reader();
-        let mut out = fs::File::create(&tmp).map_err(|e| e.to_string())?;
-        let mut sha=Sha256::new();let mut buf=[0u8;65536];let mut total=0u64;let mut reported=0;
-        loop { let n=reader.read(&mut buf).map_err(|e|e.to_string())?;if n==0{break;} total+=n as u64;if total>600*1024*1024{return Err("Модель завелика".into())} sha.update(&buf[..n]);out.write_all(&buf[..n]).map_err(|e|e.to_string())?;if total/1048576>reported{reported=total/1048576;on_progress(&format!("{name}: {reported} МБ"));} }
-        out.sync_all().map_err(|e|e.to_string())?;drop(out);
-        if format!("{:x}",sha.finalize())!=hash {let _=fs::remove_file(&tmp);return Err("SHA-256 моделі не збігається".into());}
-        fs::rename(tmp, &model).map_err(|e| e.to_string())?;
+    if !model.is_file() || file_hash(&model).ok().as_deref()!=Some(hash) {
+        on_progress(&format!("Завантаження {name}…"));
+        let agent=ureq::AgentBuilder::new().redirects(10).timeout_connect(Duration::from_secs(15)).timeout_read(Duration::from_secs(45)).build();
+        let url=format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{name}");
+        let tmp=model.with_extension("bin.part");
+        let mut offset=fs::metadata(&tmp).map(|m|m.len()).unwrap_or(0);
+        if offset>600*1024*1024{let _=fs::remove_file(&tmp);offset=0;}
+        if offset>0 && file_hash(&tmp).ok().as_deref()==Some(hash){fs::rename(tmp,&model).map_err(|e|e.to_string())?;return Ok(());}
+        let request=|offset|{let mut req=agent.get(&url).set("User-Agent","HVK_AI_Bar/1.0");if offset>0{req=req.set("Range",&format!("bytes={offset}-"));}req.call()};
+        let mut resp=match request(offset){Ok(r)=>r,Err(ureq::Error::Status(416,_))=>{offset=0;request(0).map_err(|e|e.to_string())?},Err(e)=>return Err(e.to_string())};
+        if offset>0 && (resp.status()!=206 || !resp.header("Content-Range").is_some_and(|v|v.starts_with(&format!("bytes {offset}-")))) {offset=0;if resp.status()!=200{resp=request(0).map_err(|e|e.to_string())?;}}
+        let expected_size=resp.header("Content-Length").and_then(|s|s.parse::<u64>().ok()).map(|n|n+offset);
+        let mut out=fs::OpenOptions::new().create(true).write(true).append(offset>0).truncate(offset==0).open(&tmp).map_err(|e|e.to_string())?;
+        let mut reader=resp.into_reader();let mut buf=[0u8;65536];let mut total=offset;let mut reported=0;
+        loop{cancelled()?;let n=reader.read(&mut buf).map_err(|e|e.to_string())?;if n==0{break;}total+=n as u64;if total>600*1024*1024{return Err("Модель завелика".into());}out.write_all(&buf[..n]).map_err(|e|e.to_string())?;
+            if total/1048576>reported{reported=total/1048576;let progress=expected_size.filter(|n|*n>0).map(|n|format!("{}% · ",total.saturating_mul(100).checked_div(n).unwrap_or(0).min(100))).unwrap_or_default();on_progress(&format!("{progress}{reported} МБ · скасувати"));}
+        }
+        out.sync_all().map_err(|e|e.to_string())?;drop(out);cancelled()?;
+        if file_hash(&tmp)?!=hash{let _=fs::remove_file(&tmp);return Err("SHA-256 моделі не збігається. Повтори завантаження".into());}
+        fs::rename(tmp,&model).map_err(|e|e.to_string())?;
     }
 
     Ok(())
@@ -630,7 +637,7 @@ fn local(path: &Path, lang: Lang, tier:&str, threads:u32, valid:&impl Fn()->bool
     let model = root.join(model_name(tier).0);
     let model=if tier=="base"&&!model.exists()&&root.join("ggml-base.bin").is_file(){root.join("ggml-base.bin")}else{model};
     if !exe.is_file() || !model.is_file() {
-        return Err("Встанови офлайн-голос у Налаштування → Голос".into());
+        return Err("Встанови вибрану модель у Налаштування → Мікрофон".into());
     }
     let out = path.with_extension("wav.txt");
     if out.exists() {
