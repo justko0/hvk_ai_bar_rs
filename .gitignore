@@ -18,3 +18,11 @@ api_keys.json
 work.dic
 *.wav
 *.backups/
+
+recordings/
+voice_history.json
+voice_stats.json
+whisper/
+HVK_Data/
+*.wav
+*.part
