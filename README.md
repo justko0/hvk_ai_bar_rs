@@ -1,93 +1,143 @@
-# HVK AI Bar
+# HVK AI Bar — Rust Edition
 
-Панель підказок для **Hot Virtual Keyboard** у Windows x64. Допомагає набирати український та англійський текст меншою кількістю натискань. Панель відстежує вікно екранної клавіатури, показує варіанти слів і вставляє обраний текст в активну програму. Потрібна окремо встановлена Hot Virtual Keyboard.
+[Українська документація](README.uk.md) · [Windows builds](https://github.com/justko0/hvk_ai_bar_rs/actions)
 
-## Перший запуск
+A native Windows x64 companion for **Hot Virtual Keyboard** that combines adaptive Ukrainian/English word prediction, spelling correction, contextual phrase completion, and voice-to-text. This Rust edition replaces the earlier Python prototype with native Win32 windows, Windows audio capture, a local SQLite language memory, and optional cloud AI. Hot Virtual Keyboard itself is a separate application and must be installed.
 
-1. У [GitHub Actions](https://github.com/justko0/hvk_ai_bar_rs/actions) відкрийте успішну збірку та завантажте артефакт `hvk_ai_bar-windows-x64`. Розпакуйте ZIP у папку з правом запису.
-2. Запустіть Hot Virtual Keyboard і `hvk_ai_bar.exe`. Для першого завантаження словників потрібен інтернет. Після цього базові підказки працюють локально.
-3. Наберіть кілька разів «Привіт, як ти?». Потім введіть «пр». Середня позиція відведена найімовірнішому варіанту. Після пробілу доступні продовження фрази. Результат залежить від словника й попереднього введення.
+## Features
 
-## Як працює прогнозування
+- **Local-first prediction:** suggestions from two letters by default, ranked by frequency, personal usage, recent context, typing corrections, and keyboard-layout errors. The highest-ranked suggestion occupies the center of the bar; choose three or five suggestions.
+- **Personal language memory:** learn individual words and recurring expressions, use up to five previous words for next-word prediction, and suggest multi-word continuations when confidence is high. Local statistical prediction is not a full grammar or language model.
+- **Spelling assistance:** insertion, deletion, substitution, adjacent transposition, keyboard-neighbor weighting, Ukrainian endings, and explicit correction feedback. New words may be added by confirming the original spelling.
+- **Native compact settings:** dark accent-aware side panel, automatic placement around the keyboard, DPI-aware scaling, appearance, dictionaries, voice/API, privacy, system, microphone, statistics, and optional AI.
+- **Voice dictation:** Windows WASAPI input via CPAL; 16 kHz mono PCM; microphone selection, gain and noise gate, 1/5/10-minute recording limits, live duration and peak level. Enter stops recording; recognized text is inserted into the original field. Optional automatic Enter after insertion is disabled by default.
+- **One-click offline speech:** automatic download, extraction, SHA-256 verification and activation of the selected Whisper model. No API key is required for offline speech after installation.
+- **Optional cloud AI:** Gemini, Groq, Cloudflare Workers AI for speech; Gemini and OpenRouter for low-confidence text prediction. Provider keys remain independent of offline mode.
+- **Portable learning:** separate personal/work profiles, local dialogue import, export/import of learned words, phrases and ranking preferences, automatic SQLite backups.
+- **Metrics:** prediction selection and ranking, corrections, next-word usage, estimated saved characters and latency percentiles; aggregate voice statistics for 1/7/30 days. Audio is not archived by the application.
 
-- Під час набору алгоритм шукає збіги за початком слова. На коротких префіксах він надає перевагу приблизно 10 тисячам найчастіших слів кожної мови, особистим словам і контекстним збігам. Повний словник залишається доступним.
-- Від двох літер зростає вплив особистої частоти. Від двох літер для невідомого слова перевіряються пропуск, вставка, заміна та перестановка сусідніх літер. Щоб навчити програму нового слова, виберіть власне написання на панелі при ввімкненому навчанні.
-- Після пробілу модель використовує до п’яти попередніх слів для персональних послідовностей. Повторювані особисті послідовності мають пріоритет. За достатньої впевненості пропонується до п’яти слів разом. Це статистичний прогноз, без гарантії змістовної точності.
+## Installation and first run
 
-- Перед показом 3 або 5 підказок модель переоцінює до 40 кандидатів. Повторне відхилення першого варіанта зменшує його вагу. Вибір виправлення й ручні виправлення однієї помилки після Backspace впливають на наступні підказки.
-- [quality.rs](src/quality.rs) враховує сусідство клавіш, час доби для вітань і поширені українські закінчення. Це набір правил для ранжування відомих слів, без повного граматичного аналізу.
+1. Install and open Hot Virtual Keyboard on Windows x64.
+2. Open a successful [GitHub Actions build](https://github.com/justko0/hvk_ai_bar_rs/actions), download `hvk_ai_bar-windows-x64`, and extract its ZIP into a writable folder.
+3. Run `hvk_ai_bar.exe`. The first run automatically downloads and prepares Ukrainian and English dictionaries, creates `HVK_Data`, a configuration file, and the SQLite memory. Internet is required for the initial dictionary setup.
+4. Open the on-screen keyboard to display the suggestion bar. Open the gear icon for settings. Begin typing and select a suggestion to insert it into the focused application.
 
-## Дані та приватність
+After dictionary initialization, ordinary text suggestions work without an Internet connection. Speech is also offline when a Whisper model is installed and offline recognition is enabled. Cloud assistance is optional.
 
-Меню → **Система → Папка даних**. Для нового встановлення це `HVK_Data` поруч з EXE. Якщо створити її не вдається, програма пробує `%LOCALAPPDATA%\HVK_Data`. Якщо поруч з EXE уже є конфіг або база, зберігається старе розташування.
+## Offline voice setup
 
-| Файл | Призначення |
-| --- | --- |
-| `config.ini` | Параметри панелі й локальні шляхи. Ключі зберігаються у Windows Credential Manager. Якщо імпорт старого ключа не вдався, перевірте, чи не залишився він у старому INI. |
-| `*.dic` | Словники. Додатковий `custom.dic` читається поруч із базою. |
-| `hvk_context_memory.db` | SQLite з частотами слів та послідовностей. Зберігається біля першого налаштованого словника. |
-| `memory.json`, `memory-work.json` | Незашифрована резервна копія навченої пам’яті без конфігурації. Може містити приватні фрази. |
+Open **Settings → Microphone**, select a model, then click **Install and enable**. The installer fetches the pinned official Windows CPU release of whisper.cpp and the model, verifies the SHA-256 checksums, automatically extracts the executable and its dependencies, and saves the model selection and `offline = 1`. No manual extraction, API credentials, or separate Whisper setup is needed. The first installation requires Internet access. Download cancellation, progress and partial-model resume are supported.
 
-Програма отримує події введення через глобальні обробники Windows. Перед введенням паролів чи конфіденційних даних закрийте панель. Автоматичне розпізнавання захищених полів не гарантоване. Вимкнення навчання призупиняє запам’ятовування набору та хмарні запити, але не видаляє базу. Перемикання очищує поточний контекст.
+| Model | Approx. download | When to choose |
+| --- | ---: | --- |
+| Tiny (quantized) | 31 MB | Lower-power CPU, quickest start |
+| Base (quantized) | 60 MB | Balanced default |
+| Small | 488 MB | Better recognition at higher CPU/memory cost |
+| Medium (quantized) | 539 MB | Higher-quality candidate for more powerful CPUs |
 
-### Gemini за бажанням
+Use **CPU threads** to tune processing. These models run on the CPU; GPU acceleration is not part of this release. Accuracy and latency depend on language, hardware, microphone and background noise. The existing `ggml-base.bin` installation is supported.
 
-За замовчуванням `gemini_enabled = 0`. У вікні **Налаштування** введіть ключ, перевірте доступ до моделі, збережіть параметри й увімкніть Gemini в меню **Штучний інтелект**. Перевірка надсилає ключі лише відповідним провайдерам і перевіряє доступ до інформації про модель. Потрібне активне навчання. Коли є вільні позиції та оцінка впевненості нижча за поріг, до Google може передаватися до восьми останніх слів поточного речення. Відповіді заповнюють вільні позиції. Можлива тарифікація API. Вимкнення не відкликає вже надіслані запити.
+### Dictation workflow
 
-### Навчання з діалогу
+1. Focus the destination text field and press the microphone button.
+2. Dictate. Press Enter or the microphone button again to stop; Escape cancels the recording.
+3. The application transcribes audio and inserts text into the original field. A focus or page change aborts insertion. An optional setting sends an additional Enter after confirmed insertion; leave it off if you want to edit before sending.
 
-Запишіть `dialog.txt` у UTF-8 у папку даних. Перший рядок визначає автора, далі кожна репліка займає один рядок.
+Audio is temporarily written as a continuously updated WAV while capturing and transcribing. Recordings longer than five minutes are processed in chunks without changing the original audio. Normal completion, cancellation and errors trigger temporary-file cleanup; abrupt termination or Windows file locking can leave temporary files that may require system cleanup. Aggregate statistics contain durations, counts and processing time, not audio or transcript history.
+
+## Cloud API configuration
+
+Keys are stored through Windows Credential Manager, not hardcoded in source. Create your own keys and use the direct links in Settings. Provider accounts may have variable quotas and charges; the program's usage counters are local protective estimates, not the providers' billing or quota dashboards.
+
+| Provider | Role | Get a key |
+| --- | --- | --- |
+| Google Gemini | Optional next-word assistance; speech recognition | [Google AI Studio](https://aistudio.google.com/apikey) |
+| Groq | Speech recognition fallback | [Groq Console](https://console.groq.com/keys) |
+| Cloudflare Workers AI | Speech recognition fallback | [REST API setup](https://developers.cloudflare.com/workers-ai/get-started/rest-api/) |
+| OpenRouter | Optional next-word prediction through `openrouter/free` | [OpenRouter keys](https://openrouter.ai/keys) |
+| whisper.cpp | Local speech recognition | Installed directly from Settings; no key |
+
+Cloud voice mode attempts configured providers in order: Gemini → Groq → Cloudflare → local Whisper. Explicit offline mode uses only local Whisper and does not upload audio. Model availability can change; use the built-in Gemini/Groq model-access check and consult provider documentation for actual quotas. OpenRouter's free router is not a speech provider and its free limits are variable. No other paid provider is silently enabled.
+
+Gemini text prediction is off by default. With cloud text assistance enabled and user learning active, up to eight recent words of the current sentence may be sent to the configured provider for a low-confidence prediction. Responses occupy available positions; stale responses are discarded. Turning off cloud assistance cannot recall a request already transmitted. Installing Whisper does not remove the configured keys.
+
+## Personalization and prediction architecture
+
+The predictor indexes common dictionary words and personal vocabulary, generates typo candidates, then reranks up to forty candidates with local contextual and quality signals. Short prefixes prioritize everyday words and learned terms; longer prefixes can use the full dictionary. Because repetition strengthens personal weights, typing `пр` after repeatedly using `привіт` can bring it to the center. After a space, contextual sequences provide likely continuations such as `як ти`.
+
+Learning is based on statistical counts, repeated context, correction choices, recency and user feedback. It does not store a full chronological transcript of every conversation. Predictions can be wrong, especially for sparse or unfamiliar context. Use a held-out set of conversations to measure individual prediction quality.
+
+### Learn from a dialogue
+
+Create UTF-8 `dialog.txt` in the data directory. The first line identifies the author to learn from; each subsequent line uses `Author: message`.
 
 ```text
-Олена
-Олена: Привіт, як ти?
-Андрій: Усе добре.
-Олена: Привіт, як ти сьогодні?
+Olena
+Olena: Привіт, як ти?
+Andrii: Усе добре.
+Olena: Привіт, як ти сьогодні?
 ```
 
-Виберіть **Навчання → Навчити з dialog.txt**. У прикладі враховуються лише репліки Олени. Видаліть часові мітки та приватні дані до імпорту. Повторний імпорт підсилює вагу. Вихідний TXT залишається на диску. Імпорт виконується локально. База не відтворює повну хронологію листування.
+Select **Dictionaries → Learn from dialogue**. Only the selected author's messages contribute to the language memory. Import runs locally. Remove timestamps and sensitive information first; repeated imports increase counts. The original text file remains on disk.
 
-### Перенесення пам’яті
+### Move learning between computers
 
-Виберіть **Словники → Експорт профілю**. Перенесіть `memory.json` для особистого або `memory-work.json` для робочого профілю. Виберіть цей самий профіль і **Словники → Імпорт профілю**. Зберігаються слова, фрази, ваги, приховані слова та статистика. Для однакових слів зберігається більша частота, для параметрів моделі — запис із пізнішою датою. Старий двокомпонентний JSON підтримується. Ліміт імпорту 64 МБ. Власні словники й файли `*.shortcuts.txt` переносіть окремо. SQLite створює до семи щоденних копій під час відкриття непорожньої бази. Скидання профілю залишає копії на диску.
+Use **Dictionaries → Export profile** for `memory.json` or `memory-work.json`. Import into the corresponding profile on the new installation. Exports include learned words, context, ranking preferences, hidden words and statistics; they are not encrypted and may contain private phrases. The import limit is 64 MB; dictionaries and `.shortcuts.txt` files are transferred separately. Duplicate word counts use the larger frequency and newer model parameters take precedence. Local SQLite backups preserve up to seven recent daily snapshots when a nonempty database is opened.
 
-### Голос
+## Data and privacy
 
-- Натисни мікрофон або Enter під час запису. Enter завершує запис, не надсилаючи порожнього повідомлення. Після розпізнавання текст вставляється у те саме поле. Автоматичне додаткове натискання Enter вимкнено за замовчуванням; його можна увімкнути в «Мікрофон».
-- WASAPI через CPAL записує моно PCM WAV (16 кГц, 16 біт), оновлюючи заголовок приблизно щосекунди. Ліміт 1, 5 або 10 хвилин; довгі записи розбиваються на частини до 5 хвилин під час розпізнавання, вихідний файл не змінюється.
-- У «Мікрофон» доступні індекс пристрою, перелік мікрофонів, програмне підсилення 25–300%, простий шумовий поріг (0 вимикає його) та вибір потоків CPU. Панель показує час і піковий рівень сигналу.
-- WAV існує лише у тимчасовій папці Windows: під час запису, розпізнавання та вставлення тексту. Після завершення (успіх, помилка чи скасування) файл автоматично видаляється. Escape скасовує запис. Архів голосових записів не ведеться; статистика містить лише кількість, тривалість і час обробки.
-- Хмарний ланцюжок використовує налаштовані Gemini, Groq, Cloudflare, потім локальний Whisper. Режим «офлайн» не надсилає звук у мережу. Зміна фокусу скасовує вставлення, вже передане аудіо відкликати неможливо.
-- Локальний Whisper: вибери tiny (приблизно 31 МБ), base (60 МБ), small (488 МБ) або medium (539 МБ) і натисни «Встановити й увімкнути». Офіційний CPU-білд whisper.cpp завантажується й розпаковується автоматично; перевіряється SHA-256 архіву та моделі. Є індикатор відсотків, скасування та докачування часткового файлу. Після перевірки обрана модель та офлайн-режим автоматично зберігаються; Gemini та інші ключі не видаляються. Моделі не включені в EXE; для першого встановлення потрібен інтернет. Успадкована базова ggml-base.bin підтримується.
+The default data directory is `HVK_Data` next to the executable, with `%LOCALAPPDATA%\HVK_Data` as a fallback. Existing installations with an adjacent configuration or database keep their location. Open it from **Settings → System → Data folder**.
 
-## API та приватність
+| File or directory | Purpose |
+| --- | --- |
+| `config.ini` | Application settings and dictionary paths; API secrets live in Credential Manager |
+| `*.dic`, `custom.dic` | Language resources and custom vocabulary |
+| `hvk_context_memory.db`, `hvk_work.db` | SQLite personal and work memory |
+| `*.shortcuts.txt` | User shortcut definitions |
+| `memory.json`, `memory-work.json` | Optional unencrypted exported profile |
+| `whisper/` | Verified local speech executable, dependencies and model files |
+| `voice_stats.json`, `voice_history.json` | Aggregate usage counters and voice statistics |
 
-- [Gemini](https://aistudio.google.com/apikey), [Groq](https://console.groq.com/keys), [Cloudflare Workers AI](https://developers.cloudflare.com/workers-ai/get-started/rest-api/) — ключі створюються у власних облікових записах. Кнопки відкривають відповідні сторінки.
-- [OpenRouter](https://openrouter.ai/keys) — необов’язкове джерело прогнозу наступного слова через openrouter/free; використовує до 8 слів контексту лише за згодою. Це безкоштовний маршрутизатор із змінними квотами; не використовується для голосу. Gemini лишається альтернативою.
-- Deepgram пропонує стартовий кредит, Hugging Face має залежні від тарифу кредити; це не гарантовані постійно безкоштовні API, тому вони не ввімкнені автоматично.
-- Голосові ліміти в інтерфейсі — локальні захисні лічильники, не фактичні квоти провайдера. У Cloudflare нейрони оцінюються. Офіційні квоти та вартість перевіряй у своєму акаунті.
-- Статистика: Top-1/Top-3, вибори, наступні слова, виправлення, оцінка зекономлених символів, p50/p95, голосові підсумки за 1/7/30 днів. Не записуються тексти аудіотранскрипцій у статистику.
+The application uses Windows global input hooks. Do not enter passwords or sensitive material while prediction/learning is active: automatic detection of protected inputs is best effort, not guaranteed. Use exclusions, pause learning or close the bar as appropriate. Changing the input target resets active context. Do not commit credentials, personal memory, imported dialogue, or temporary audio to Git.
 
-## Розробка
+## Developer guide
 
-Для локальної збірки потрібні Windows x64, Rust stable з компілятором MSVC, Visual Studio Build Tools із C++ та Windows SDK.
+### Toolchain
+
+- Windows x64
+- Stable Rust, MSVC target (`x86_64-pc-windows-msvc`)
+- Visual Studio Build Tools with Desktop development with C++ and Windows SDK
 
 ```powershell
 cargo test --release
 cargo build --release
 ```
 
-Виконуваний файл — `target/release/hvk_ai_bar.exe`. У CI сценарій [build.yml](.github/workflows/build.yml) запускає тести перед пакуванням. Реальну взаємодію з клавіатурою та Gemini перевіряйте окремо.
+The release binary is `target/release/hvk_ai_bar.exe`. [GitHub Actions](.github/workflows/build.yml) runs release-mode tests before packaging the executable. Test the actual Windows desktop, microphone and provider credentials separately from the automated suite.
 
-| Модуль | Відповідальність |
+### Module map
+
+| File | Responsibility |
 | --- | --- |
-| [main.rs](src/main.rs), [config.rs](src/config.rs) | Запуск, конфігурація, шляхи та автозапуск |
-| [win_hvk.rs](src/win_hvk.rs), [overlay.rs](src/overlay.rs) | Вікна Win32, введення, панель, команди імпорту й експорту |
-| [dict_dl.rs](src/dict_dl.rs), [text.rs](src/text.rs) | Отримання словників, нормалізація й визначення мови |
-| [predictor.rs](src/predictor.rs) | Ранжування, корекція, контекст, фоновий запис у SQLite |
-| [settings.rs](src/settings.rs), [vault.rs](src/vault.rs) | Вікно параметрів і системне сховище ключів |
-| [adaptive.rs](src/adaptive.rs), [focus.rs](src/focus.rs) | Зворотний зв’язок, метрики та перевірка процесу |
-| [voice.rs](src/voice.rs) | Запис WAV, Groq і локальне розпізнавання |
-| [ai.rs](src/ai.rs) | Необов’язковий клієнт Gemini, кеш і відкидання застарілих результатів |
+| [`main.rs`](src/main.rs), [`config.rs`](src/config.rs) | Startup, bootstrap, configuration and data directories |
+| [`win_hvk.rs`](src/win_hvk.rs), [`overlay.rs`](src/overlay.rs) | Win32 window discovery, keyboard hooks, insertion, bar and commands |
+| [`settings.rs`](src/settings.rs), [`skin.rs`](src/skin.rs) | Native compact settings, rendering, scale, keyboard-safe placement |
+| [`dict_dl.rs`](src/dict_dl.rs), [`text.rs`](src/text.rs) | Dictionary retrieval, normalization and language selection |
+| [`predictor.rs`](src/predictor.rs), [`quality.rs`](src/quality.rs), [`adaptive.rs`](src/adaptive.rs) | Candidate generation, contextual ranking, correction, feedback and metrics |
+| [`capture.rs`](src/capture.rs), [`voice.rs`](src/voice.rs) | WASAPI capture, resampling, WAV lifecycle, Whisper installation, transcription and fallback |
+| [`ai.rs`](src/ai.rs) | Optional cloud prediction, cache and stale-request protection |
+| [`vault.rs`](src/vault.rs), [`focus.rs`](src/focus.rs), [`privacy.rs`](src/privacy.rs) | Credential storage, target checks and privacy safeguards |
 
-Для оцінки якості відкладіть частину діалогів до навчання. На цих даних порівнюйте частку влучань у центрі й у трійці після двох літер, точність наступного слова та затримку на 95-му перцентилі. Не додавайте реальні діалоги, ключі чи копії пам’яті в репозиторій.
+### Verification and quality gates
+
+- `cargo test --release`: context learning, two-letter ranking, spelling errors, wrong layouts, native menu geometry and controls, cancellation before uploads, resampling, 60/300/600-second WAV round-trips and temporary-audio cleanup.
+- Live Windows smoke tests: first launch initializes dictionaries and SQLite; verify that the settings sheet does not overlap the on-screen keyboard; check focus, Enter and Escape in a local editor.
+- Install a model from Settings and confirm the saved offline flag, model checksum and real microphone input. With explicit permission, test each configured cloud provider using a non-sensitive phrase.
+- Measure Top-1/Top-3 after two characters, next-word hit rate, correction accuracy, p50/p95 latency, and offline transcription quality across CPU models. Do not describe these metrics as guaranteed accuracy without a documented benchmark.
+
+This Rust edition is suitable for iterative Windows testing and distribution as a GitHub Actions artifact. Third-party API service availability, physical microphone behavior, DPI/monitor combinations and transcription accuracy still require device-level validation. Keep data and credentials outside the source repository.
+
+### Voice proofreading
+
+The existing **Smart punctuation** setting normalizes common spacing, capitalization, greeting commas and simple questions locally. It is rule-based, not an offline grammar model. In cloud mode, the optional **AI voice correction** switch sends the recognized transcript (not an additional audio upload) to the configured Gemini model for conservative proofreading. It is off by default, explicitly confirmed, bounded by the local Gemini counter and a seven-second timeout; on failure or unsuitable output, the local transcript is used. Names, numbers, meaning and language should be preserved; check important messages before auto-sending. Offline speech never uses this cloud proofreading option. The close button sits beside the language indicator on the left of the bar.
