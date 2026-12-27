@@ -26,6 +26,11 @@ unsafe fn values(h:HWND,mut c:Config)->Result<Config,&'static str>{
     c.accent=u32::from_str_radix(&field(h,20),16).ok().filter(|x|*x<=0xffffff).ok_or("Колір у форматі RRGGBB")?;
     c.exclude=field(h,21).to_lowercase();
     c.mic=num(22,0,128)? as u32;
+    c.mic_gain=num(25,25,300)? as u32;c.noise_gate=num(26,0,100)? as u32;
+    c.voice_seconds=num(27,60,600)? as u32;if ![60,300,600].contains(&c.voice_seconds){return Err("Тривалість: 60, 300 або 600 секунд")}
+    c.voice_model=field(h,28).to_lowercase();if !["tiny","base","small","medium"].contains(&c.voice_model.as_str()){return Err("Модель: tiny, base, small або medium")}
+    c.voice_threads=num(29,1,32)? as u32;c.voice_send=checked(h,35);c.keep_audio=checked(h,36);
+    c.openrouter_key=field(h,30);c.openrouter_enabled=checked(h,37)&&!c.openrouter_key.is_empty();
     c.corrections=checked(h,31);c.offline=checked(h,32);
     c.smart_punct=checked(h,33);c.learn_enabled=checked(h,34);
     if c.gemini_api_key.is_empty(){c.gemini_enabled=false;}
@@ -58,7 +63,7 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
             SetBkColor(w as isize,0x121214);
             return BRUSH.get()
         }
-        WM_TIMER=>{hover(h);return 0}
+        WM_TIMER=>{hover(h);if PAGE.get()==6{if let Some(sh)=SHARED.get(){if sh.dl_busy.load(Ordering::Acquire){let msg=sh.ui.lock().ok().and_then(|u|u.status.as_ref().map(|(s,_)|s.clone())).unwrap_or_default();let b=GetDlgItem(h,1105);if field(h,1105)!=msg{SetWindowTextW(b,wide(&msg).as_ptr());InvalidateRect(b,ptr::null(),0);}}else if field(h,1105)!="Завантажити вибрану модель"{let b=GetDlgItem(h,1105);SetWindowTextW(b,wide("Завантажити вибрану модель").as_ptr());InvalidateRect(b,ptr::null(),0);}}}return 0}
         WM_LBUTTONDOWN if ((l>>16)&65535)<px(80) as isize=>{
             SendMessageW(h,WM_NCLBUTTONDOWN,2,0);return 0
         }
@@ -80,8 +85,8 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
     }
     if msg==WM_COMMAND && w>>16==0 {
         let id=w&65535;
-        if (200..207).contains(&id){switch(h,id-200);return 0}
-        if (31..=34).contains(&id){
+        if (200..209).contains(&id){switch(h,id-200);return 0}
+        if (31..=37).contains(&id){
             let b=GetDlgItem(h,id as i32);
             SetWindowLongPtrW(b,GWLP_USERDATA,(!checked(h,id as i32))as isize);
             DIRTY.set(true);refresh(h);return 0
@@ -92,6 +97,26 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
             DIRTY.set(true);refresh(h);return 0
         }
         if matches!(id,2|42|43){DestroyWindow(h);return 0}
+        if (70..=79).contains(&id){
+            match id{
+                70|71=>{let gain=field(h,25).parse::<i32>().unwrap_or(100);SetWindowTextW(GetDlgItem(h,25),wide(&(gain+if id==70{-25}else{25}).clamp(25,300).to_string()).as_ptr());},
+                72=>note(h,&crate::voice::mic_devices()),
+                73=>{let p=crate::voice::recordings_dir();let _=std::fs::create_dir_all(&p);let _=std::process::Command::new("explorer.exe").arg(p).spawn();},
+                74=>{let _=std::process::Command::new("explorer.exe").arg("https://aistudio.google.com/apikey").spawn();},
+                75=>{let _=std::process::Command::new("explorer.exe").arg("https://console.groq.com/keys").spawn();},
+                76=>{let _=std::process::Command::new("explorer.exe").arg("https://developers.cloudflare.com/workers-ai/get-started/rest-api/").spawn();},
+                77=>{let _=std::process::Command::new("explorer.exe").arg("https://openrouter.ai/keys").spawn();},
+                78=>{let _=std::process::Command::new("explorer.exe").arg("https://openrouter.ai/collections/free-models").spawn();},
+                79=>{let key=field(h,30);thread::spawn(move||{let msg=if key.is_empty(){"Ключ відсутній".into()}else{match ureq::AgentBuilder::new().redirects(0).timeout(std::time::Duration::from_secs(10)).build().get("https://openrouter.ai/api/v1/key").set("Authorization",&format!("Bearer {key}")).call(){Ok(_)=>"Ключ OpenRouter активний".into(),Err(e)=>format!("OpenRouter: {e}")}};note(0,&msg);});},_=>{}
+            } return 0;
+        }
+        if (80..=83).contains(&id){let tier=["tiny","base","small","medium"][(id-80) as usize];SetWindowTextW(GetDlgItem(h,28),wide(tier).as_ptr());DIRTY.set(true);refresh(h);return 0;}
+        if id==1105{
+            let Some(sh)=SHARED.get() else{return 0};
+            if sh.dl_busy.swap(true,Ordering::AcqRel){note(h,"Завантаження вже триває");return 0;}
+            let tier=field(h,28).to_lowercase();if !["tiny","base","small","medium"].contains(&tier.as_str()){sh.dl_busy.store(false,Ordering::Release);note(h,"Вибери модель");return 0;}
+            let bg=sh.clone();thread::spawn(move||{let result=crate::voice::install_offline_whisper(&tier,|msg|set_status(&bg,Some(msg.to_string()),60));bg.dl_busy.store(false,Ordering::Release);match result{Ok(())=>{note(0,"Модель завантажено. Збережи параметри, щоб використовувати її.");set_status(&bg,Some("Офлайн-модель готова".into()),5);},Err(e)=>note(0,&e)}});return 0;
+        }
         if id>=1000{
             if PAUSED.get() && !matches!(id,1103|1102){note(h,"Спершу вимкни інкогніто в розділі «Приватність».");return 0}
             if DIRTY.get() && MessageBoxW(h,wide("Закрити налаштування без збереження й виконати дію?").as_ptr(),wide("Незбережені зміни").as_ptr(),MB_YESNO|MB_DEFBUTTON2)!=IDYES{return 0}
@@ -110,10 +135,11 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
                 });
                 return 0
             }
-            if !c.offline && (old.offline||c.groq_api_key!=old.groq_api_key) && !c.groq_api_key.is_empty() &&
-                MessageBoxW(h,wide("За натисканням мікрофона запис надсилатиметься до Groq. Дозволити?").as_ptr(),wide("Голос").as_ptr(),MB_YESNO|MB_DEFBUTTON2)!=IDYES{return 0}
+            if c.openrouter_enabled && (!old.openrouter_enabled||old.openrouter_key!=c.openrouter_key) && MessageBoxW(h,wide("OpenRouter отримуватиме до 8 останніх слів за низької впевненості локального прогнозу. Дозволити?").as_ptr(),wide("OpenRouter").as_ptr(),MB_YESNO|MB_DEFBUTTON2)!=IDYES{return 0}
+            if !c.offline && (old.offline||c.groq_api_key!=old.groq_api_key||c.gemini_api_key!=old.gemini_api_key||c.cf_api_token!=old.cf_api_token) && (!c.groq_api_key.is_empty()||!c.gemini_api_key.is_empty()||!c.cf_api_token.is_empty()) &&
+                MessageBoxW(h,wide("За натисканням мікрофона аудіо може надсилатися налаштованим Gemini, Groq або Cloudflare. Дозволити?").as_ptr(),wide("Голос").as_ptr(),MB_YESNO|MB_DEFBUTTON2)!=IDYES{return 0}
             if config::save_config(&c).is_err(){note(h,"Не вдалося записати конфігурацію або ключі");return 0}
-            for (name,before,after) in [("Gemini",&old.gemini_api_key,&c.gemini_api_key),("Groq",&old.groq_api_key,&c.groq_api_key),("Cloudflare",&old.cf_api_token,&c.cf_api_token)]{
+            for (name,before,after) in [("Gemini",&old.gemini_api_key,&c.gemini_api_key),("Groq",&old.groq_api_key,&c.groq_api_key),("Cloudflare",&old.cf_api_token,&c.cf_api_token),("OpenRouter",&old.openrouter_key,&c.openrouter_key)]{
                 if !before.is_empty() && after.is_empty() && config::vault::store(name,"").is_err(){note(h,"Не вдалося видалити ключ");return 0}
             }
             let _=sh.tx.send(InputEvent::Apply(c));
@@ -135,13 +161,17 @@ fn tab(id:i32)->Option<usize>{
         15|17|31|33|34|53|55=>Some(0),
         16|19|20|60..=64=>Some(1),
         1001|1011..=1013|1099=>Some(2),
-        11|12|13|14|18|22|23|24|32|41|1015|1105|1106=>Some(3),
-        21|1103|1004|1017=>Some(4),
+        11|12|13|14|18|22|23|24|32|41|1015|1106|74..=76=>Some(3),
+        25..=29|35|36|70..=73|80..=83|1105=>Some(6),
+        1017=>Some(7),
+        30|37|77..=79=>Some(8),
+        21|1103|1004=>Some(4),
         1002|1005|1006|1014|1102|1104=>Some(5),
         _=>None
     }
 }
 unsafe fn switch(h:HWND,page:usize){
+    if page>=NAV.len(){return;}
     PAGE.set(page);
     let mut ctrl=GetWindow(h,GW_CHILD);
     while ctrl!=0{
@@ -172,13 +202,17 @@ unsafe fn build_window(c:Config)->HWND{
     if h==0{return 0}
     let available=((work.right-work.left-20) as f32/W as f32).min((work.bottom-work.top-20) as f32/H as f32);
     SCALE.set((GetDpiForWindow(h) as f32/96.0).min(available).max(0.65));
-    SetWindowPos(h,HWND_TOPMOST,work.left+(work.right-work.left-px(W))/2,work.top+(work.bottom-work.top-px(H))/2,px(W),px(H),SWP_NOACTIVATE);
+    let mut anchor:RECT=std::mem::zeroed();
+    let attached=SHARED.get().is_some_and(|sh|GetWindowRect(sh.bar_hwnd.load(Ordering::Acquire),&mut anchor)!=0);
+    let x=if attached{(anchor.left-px(W)-8).clamp(work.left,(work.right-px(W)).max(work.left))}else{work.left+(work.right-work.left-px(W))/2};
+    let y=if attached{(anchor.top-px(H)-8).clamp(work.top,(work.bottom-px(H)).max(work.top))}else{work.top+(work.bottom-work.top-px(H))/2};
+    SetWindowPos(h,HWND_TOPMOST,x,y,px(W),px(H),SWP_NOACTIVATE);
     let region=CreateRoundRectRgn(0,0,px(W)+1,px(H)+1,px(28),px(28));
     if SetWindowRgn(h,region,0)==0{DeleteObject(region);}
     EDIT_FONT.set(font(15,false,false));BRUSH.set(CreateSolidBrush(0x121214));
     let add=|id:i32,text:&str,x:i32,y:i32,w:i32,height:i32|{
-        let edit=(11..=24).contains(&id);
-        let style=if edit{128|if matches!(id,11|13|24){32}else{0}}else{11};
+        let edit=(11..=30).contains(&id);
+        let style=if edit{128|if matches!(id,11|13|24|30){32}else{0}}else{11};
         let ctrl=CreateWindowExW(0,wide(if edit{"EDIT"}else{"BUTTON"}).as_ptr(),wide(text).as_ptr(),
             WS_CHILD|WS_TABSTOP|style|if tab(id).is_none(){WS_VISIBLE}else{0},
             px(x),px(y),px(w),px(height),h,id as isize,inst,ptr::null());
@@ -192,7 +226,7 @@ unsafe fn build_window(c:Config)->HWND{
     let data=[c.gemini_api_key,c.gemini_model,c.groq_api_key,c.groq_model,
         c.num_suggestions.to_string(),c.bar_height.to_string(),c.min_prefix.to_string(),
         c.threshold.to_string(),c.opacity.to_string(),format!("{:06X}",c.accent),c.exclude,c.mic.to_string(),
-        c.cf_account_id,c.cf_api_token];
+        c.cf_account_id,c.cf_api_token,c.mic_gain.to_string(),c.noise_gate.to_string(),c.voice_seconds.to_string(),c.voice_model,c.voice_threads.to_string(),c.openrouter_key];
     for page in 0..NAV.len(){
         for &(id,row,_) in fields(page){
             if page==3{
@@ -209,7 +243,7 @@ unsafe fn build_window(c:Config)->HWND{
                 };
                 add(id,&data[(id-11)as usize],fx,fy,fw,20);
             }else{
-                let (x,w)=if id==21{(410,WIDTH-208)}else{(LEFT+WIDTH-100,76)};
+                let (x,w)=if matches!(id,21|30){(410,WIDTH-208)}else{(LEFT+WIDTH-100,76)};
                 add(id,&data[(id-11)as usize],x,y(row)+15,w,22);
             }
         }
@@ -218,7 +252,10 @@ unsafe fn build_window(c:Config)->HWND{
         (31,2,"Підказувати виправлення",c.corrections),
         (33,3,"Розумна пунктуація",c.smart_punct),
         (34,4,"Навчатися під час набору",c.learn_enabled),
-        (32,0,"Розпізнавати офлайн  ·  whisper.cpp",c.offline)
+        (32,0,"Розпізнавати офлайн  ·  whisper.cpp",c.offline),
+        (35,5,"Автоматично надіслати Enter після диктування",c.voice_send),
+        (36,6,"Зберігати успішні WAV у папці recordings",c.keep_audio),
+        (37,1,"OpenRouter: лише безкоштовний маршрутизатор",c.openrouter_enabled)
     ]{
         let (tx,tw,ty,th)=if id==32{(COL2_X,COL_W,492,34)}else{(LEFT,WIDTH,y(row),52)};
         let control=add(id,label,tx,ty,tw,th);
@@ -233,7 +270,7 @@ unsafe fn build_window(c:Config)->HWND{
         (GEMINI,3,if c.gemini_enabled{"Вимкнути Gemini"}else{"Увімкнути Gemini"}),
         (41,4,"Перевірити ключі Gemini та Groq"),
         (1103,0,if PAUSED.get(){"Вимкнути інкогніто"}else{"Увімкнути інкогніто"}),
-        (MENU_STATS,2,"Статистика прогнозів"),(MENU_RESET_MEM,4,"Скинути пам’ять профілю…"),
+        (MENU_STATS,6,"Детальна статистика прогнозів"),(MENU_RESET_MEM,4,"Скинути пам’ять профілю…"),
         (MENU_AUTOSTART,0,if config::is_autostart_enabled(){"Вимкнути автозапуск"}else{"Увімкнути автозапуск"}),
         (FOLDER,1,"Відкрити папку даних"),(MENU_OPEN_CFG,2,"Редагувати config.ini"),
         (MENU_RELOAD,3,"Перечитати параметри та словники"),(1102,4,"Діагностика"),
@@ -247,7 +284,12 @@ unsafe fn build_window(c:Config)->HWND{
         add(id as i32,label,bx,by,bw,bh);
     }}
     add(1104,"Збірки на GitHub",LEFT+260,y(4),WIDTH-260,51);
-    add(1105,"Встановити офлайн-голос",COL2_X,532,COL_W,32);
+    add(1105,"Завантажити вибрану модель",LEFT,542,260,30);
+    add(70,"−",LEFT+WIDTH-206,y(0)+10,40,32);add(71,"+",LEFT+WIDTH-160,y(0)+10,40,32);
+    add(72,"Мікрофони",LEFT+268,542,165,30);add(73,"Записи WAV",LEFT+440,542,184,30);
+    for (i,tier) in ["tiny","base","small","medium"].iter().enumerate(){add(80+i as i32,tier,LEFT+16+94*i as i32,y(3)+10,88,32);}
+    add(74,"Отримати ключ",COL1_X+145,282,145,19);add(75,"Отримати ключ",COL1_X+145,340,145,19);add(76,"Інструкція Token",COL2_X+145,398,145,19);
+    add(77,"Створити ключ OpenRouter",LEFT,y(2),WIDTH,52);add(78,"Безкоштовні моделі",LEFT,y(3),WIDTH,52);add(79,"Перевірити ключ",LEFT,y(4),WIDTH,52);
     add(1106,"Статистика квот",LEFT+416,222,192,28);
     add(42,"Скасувати",W-278,590,118,38);add(40,"Зберегти",W-150,590,124,38);
     switch(h,if PAUSED.get(){4}else{0});
@@ -257,7 +299,7 @@ unsafe fn build_window(c:Config)->HWND{
 }
 
 pub fn open(sh:Arc<AppShared>){
-    if sh.voice.is_recording()||sh.dl_busy.load(Ordering::Acquire){set_status(&sh,Some("Заверш поточну операцію".into()),3);return}
+    if sh.voice.is_busy()||sh.voice.is_recording()||sh.dl_busy.load(Ordering::Acquire){set_status(&sh,Some("Заверш поточну операцію".into()),3);return}
     if sh.editing.swap(true,Ordering::AcqRel){return}
     let paused=sh.suspended.swap(true,Ordering::AcqRel);
     sh.ai_req_id.fetch_add(1,Ordering::AcqRel);
@@ -265,9 +307,12 @@ pub fn open(sh:Arc<AppShared>){
     thread::spawn(move||unsafe{
         let c=sh.cfg.lock().unwrap_or_else(|e|e.into_inner()).clone();
         PAUSED.set(paused);
+        let (tx,rx)=std::sync::mpsc::channel();let _=sh.tx.send(InputEvent::ShowStats(tx));
+        PRED_STATS.with(|p|*p.borrow_mut()=rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap_or_default());
+        VOICE_STATS.with(|p|*p.borrow_mut()=[1,7,30].iter().map(|days|crate::voice::history_summary(*days)).collect());
         let h=build_window(c);
         if h!=0{
-            ShowWindow(h,SW_SHOW);
+            if AnimateWindow(h,120,AW_HOR_POSITIVE|AW_SLIDE)==0{ShowWindow(h,SW_SHOW);}
             SetForegroundWindow(h);
             SetFocus(GetDlgItem(h,200+PAGE.get() as i32));
             let mut m:MSG=std::mem::zeroed();
@@ -289,12 +334,12 @@ fn native_dialog_roundtrip(){
     unsafe{
         let h=build_window(Config::default());
         assert_ne!(h,0);
-        for id in (11..=22).chain(31..=34).chain(40..=42){assert_ne!(GetDlgItem(h,id),0,"field {id}");}
+        for id in (11..=30).chain(31..=37).chain(40..=42){assert_ne!(GetDlgItem(h,id),0,"field {id}");}
         for id in [11,13]{assert_ne!(GetWindowLongW(GetDlgItem(h,id),GWL_STYLE)&32,0);}
-        for id in [1001,1002,1004,1005,1006,1011,1012,1013,1014,1015,1016,1017,1099,1102,1103,1104,1105,1106]{
+        for id in [1001,1002,1004,1005,1006,1011,1012,1013,1014,1015,1017,1099,1102,1103,1104,1105,1106]{
             assert_ne!(GetDlgItem(h,id),0,"command {id}");
         }
-        for page in 0..7{
+        for page in 0..NAV.len(){
             SendMessageW(h,WM_COMMAND,200+page,0);
             assert_eq!(PAGE.get(),page);
             for id in 11..=22{

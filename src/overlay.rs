@@ -97,6 +97,7 @@ const MOD_SHORTCUT_MASK: u8 = MOD_LCTRL | MOD_RCTRL | MOD_LALT | MOD_LWIN | MOD_
 const MENU_DOWNLOAD: u32 = 1001;
 const MENU_AUTOSTART: u32 = 1002;
 const WM_PANEL_COMMAND:u32=WM_APP+8;
+const WM_VOICE_STOP:u32=WM_APP+9;
 const MENU_RESET_MEM: u32 = 1004;
 const MENU_OPEN_CFG: u32 = 1005;
 const MENU_RELOAD: u32 = 1006;
@@ -299,6 +300,7 @@ struct AppShared {
     visible: AtomicBool,
     voice_page:AtomicU64,
     voice_target:AtomicIsize,
+    voice_enter:AtomicBool,
     editing:AtomicBool,
     suspended: AtomicBool,
     auto_space: AtomicBool,
@@ -548,13 +550,14 @@ impl WorkerState {
         if local.len() < self.cfg.num_suggestions
             && self.pred.as_ref().is_some_and(|p|p.confidence(&snapshot)<self.cfg.threshold)
             && self.cfg.learn_enabled
-            && self.cfg.gemini_enabled && !self.cfg.gemini_api_key.trim().is_empty()
+            && ((self.cfg.openrouter_enabled && !self.cfg.openrouter_key.is_empty()) || (self.cfg.gemini_enabled && !self.cfg.gemini_api_key.trim().is_empty()))
         {
             let shared_cb = Arc::clone(&self.shared);
             let blocked=self.pred.as_ref().map(|p|p.model.blocked.clone()).unwrap_or_default();
             self.shared.ai.spawn_fetch(
-                self.cfg.gemini_api_key.clone(),
+                if self.cfg.openrouter_enabled && !self.cfg.openrouter_key.is_empty(){self.cfg.openrouter_key.clone()}else{self.cfg.gemini_api_key.clone()},
                 self.cfg.gemini_model.clone(),
+                self.cfg.openrouter_enabled && !self.cfg.openrouter_key.is_empty(),
                 snapshot,
                 local,
                 self.cfg.num_suggestions,
@@ -816,9 +819,10 @@ impl WorkerState {
                     set_status(&self.shared,Some("Вставлення неповне. Перевір текст".into()),4);
                     return true
                 }
-                if self.cfg.learn_enabled && !typed.is_empty() {
+                if self.cfg.learn_enabled {
                     if let Some(pred) = self.pred.as_mut() {
-                        pred.model.correction(&typed,&chosen);
+                        pred.model.record_usage(&typed,&chosen);
+                        if !typed.is_empty(){pred.model.correction(&typed,&chosen);}
                         if let Ok(ui)=self.shared.ui.lock(){
                             let center=ui.slots.len()/2;
                             let prev=self.context.last().map(String::as_str).unwrap_or("");
@@ -939,6 +943,7 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
                     }
                     return CallNextHookEx(0, code, wparam, lparam);
                 }
+                if vk==VK_RETURN && is_up && sh.voice_enter.swap(false,Ordering::AcqRel){return 1;}
                 if !is_down || matches!(vk, VK_SHIFT | VK_LSHIFT | VK_RSHIFT | VK_CAPITAL) {
                     return CallNextHookEx(0, code, wparam, lparam);
                 }
@@ -960,8 +965,10 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
                         let _ = sh.tx.send(InputEvent::Space);
                     }
                     VK_RETURN => {
-                        if sh.voice.is_recording() {
-                            trigger_voice_stop(&sh);
+                        if sh.voice_enter.load(Ordering::Acquire) || sh.voice.is_recording() || sh.voice.is_busy() {
+                            if !sh.voice_enter.swap(true,Ordering::AcqRel) && sh.voice.is_recording(){
+                                PostMessageW(sh.bar_hwnd.load(Ordering::Acquire),WM_VOICE_STOP,0,0);
+                            }
                             return 1;
                         }
                         let _ = sh.tx.send(InputEvent::Enter);
@@ -1379,6 +1386,7 @@ fn trigger_voice_stop(sh: &Arc<AppShared>) {
             (
                 voice::VoiceConfig {
                     offline: c.offline,
+                    model:c.voice_model.clone(), threads:c.voice_threads, keep_audio:c.keep_audio,
                     gemini_api_key: c.gemini_api_key.clone(),
                     gemini_model: c.gemini_model.clone(),
                     groq_api_key: c.groq_api_key.clone(),
@@ -1393,6 +1401,7 @@ fn trigger_voice_stop(sh: &Arc<AppShared>) {
             (
                 voice::VoiceConfig {
                     offline: true,
+                    model:"base".into(),threads:4,keep_audio:true,
                     gemini_api_key: String::new(),
                     gemini_model: String::new(),
                     groq_api_key: String::new(),
@@ -1407,6 +1416,7 @@ fn trigger_voice_stop(sh: &Arc<AppShared>) {
         ui.recording = false;
     }
     set_status(sh, Some("Розпізнавання...".into()), 15);
+    let send=sh.cfg.lock().map(|c|c.voice_send).unwrap_or(false);
     let lang = sh.ui.lock().map(|u| u.lang).unwrap_or(Lang::Uk);
     let sh_cb = Arc::clone(sh);
     let target = sh.voice_target.load(Ordering::Acquire);
@@ -1439,6 +1449,10 @@ fn trigger_voice_stop(sh: &Arc<AppShared>) {
                 set_status(&sh_cb, Some("Windows не підтвердила вставлення".into()), 4);
                 return;
             }
+            if send && target==focus::current() && (page==0 || focus::page(target)==page) && !sh_cb.suspended.load(Ordering::Acquire) {
+                if !crate::win_hvk::send_enter(){set_status(&sh_cb,Some("Текст вставлено, Enter не підтверджено".into()),6);return;}
+            }
+            let _=sh_cb.tx.send(InputEvent::ResetHistory);
             set_status(&sh_cb, None, 0);
         }
         Err(err) => {
@@ -1480,7 +1494,8 @@ unsafe fn run_menu_command(hwnd:HWND,sh:&Arc<AppShared>,cmd:u32){
             std::thread::spawn(move || {
                 set_status(&bg, Some("Встановлення офлайн-голосу...".into()), 60);
                 let cb_bg = Arc::clone(&bg);
-                let res = voice::install_offline_whisper(move |msg| {
+                let tier=bg.cfg.lock().map(|c|c.voice_model.clone()).unwrap_or_else(|_|"base".into());
+                let res = voice::install_offline_whisper(&tier,move |msg| {
                     set_status(&cb_bg, Some(msg.to_string()), 60);
                 });
                 bg.dl_busy.store(false, Ordering::Release);
@@ -1661,6 +1676,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_MOUSEACTIVATE => MA_NOACTIVATE,
         WM_ERASEBKGND => 1,
         WM_PANEL_COMMAND => {run_menu_command(hwnd,sh,wparam as u32);0}
+        WM_VOICE_STOP => {trigger_voice_stop(sh);0}
         WM_APP_UPDATE => {
             InvalidateRect(hwnd, ptr::null(), 0);
             0
@@ -1672,6 +1688,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_TIMER => {
             if wparam == TIMER_TRACK_ID {
                 track_hvk(hwnd, sh, local, true);
+                if sh.voice.is_recording(){
+                    if sh.voice.at_limit(){trigger_voice_stop(sh);}else{let sec=sh.voice.seconds();set_status(sh,Some(format!("● {:02}:{:02} · сигнал {}% · Enter / ⏹",sec/60,sec%60,sh.voice.level())),2);}
+                }
             }
             0
         }
@@ -1790,6 +1809,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             (
                                 voice::VoiceConfig {
                                     offline: c.offline,
+                    model:c.voice_model.clone(), threads:c.voice_threads, keep_audio:c.keep_audio,
                                     gemini_api_key: c.gemini_api_key.clone(),
                                     gemini_model: c.gemini_model.clone(),
                                     groq_api_key: c.groq_api_key.clone(),
@@ -1805,6 +1825,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             (
                                 voice::VoiceConfig {
                                     offline: true,
+                    model:"base".into(),threads:4,keep_audio:true,
                                     gemini_api_key: String::new(),
                                     gemini_model: String::new(),
                                     groq_api_key: String::new(),
@@ -1834,7 +1855,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         let page=if focus::app(target).is_some_and(|n|focus::browser(&n)){focus::page(target)}else{0};
                         sh.voice_page.store(page,Ordering::Release);
                         sh.voice_target.store(target,Ordering::Release);
-                        match sh.voice.start(mic) {
+                        let (gain,gate,seconds)=sh.cfg.lock().map(|c|(c.mic_gain,c.noise_gate,c.voice_seconds)).unwrap_or((100,0,300));
+                        match sh.voice.start(mic,gain,gate,seconds) {
                             Ok(()) => {
                                 if let Ok(mut ui) = sh.ui.lock() {
                                     ui.recording = true;
@@ -1859,6 +1881,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_DESTROY => {
             KillTimer(hwnd, TIMER_TRACK_ID);
+            sh.voice.finish_on_exit();
             if local.kb_hook != 0 {
                 UnhookWindowsHookEx(local.kb_hook);
             }
@@ -1919,6 +1942,7 @@ pub fn run(cfg: Config, pred: SwiftPredictor) -> Result<(), String> {
         visible: AtomicBool::new(false),
         voice_page:AtomicU64::new(0),
         voice_target:AtomicIsize::new(0),
+        voice_enter:AtomicBool::new(false),
         editing:AtomicBool::new(false),
         suspended: AtomicBool::new(false),
         auto_space: AtomicBool::new(false),

@@ -1,4 +1,8 @@
+#[path="capture.rs"] mod capture;
 use std::fs;
+use std::sync::{Mutex,atomic::AtomicU32};
+use std::io::{Read,Write};
+use sha2::{Digest,Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -10,7 +14,7 @@ use serde_json::{json, Value};
 
 use crate::config::base_dir;
 use crate::text::Lang;
-use crate::win_hvk::wide;
+
 
 pub const GEMINI_DAILY_LIMIT: u32 = 300;
 pub const GROQ_DAILY_LIMIT: u32 = 100;
@@ -67,13 +71,19 @@ fn save_stats(s: &VoiceStats) {
         "offline_used": s.offline_used,
     });
     if let Ok(text) = serde_json::to_string_pretty(&payload) {
-        let _ = fs::write(stats_path(), text);
+        let tmp=stats_path().with_extension("tmp");if fs::write(&tmp,text).is_ok(){let _=fs::rename(tmp,stats_path());}
     }
 }
 
+pub fn model_name(tier:&str)->(&'static str,&'static str) { match tier {
+    "tiny"=>("ggml-tiny-q5_1.bin","818710568da3ca15689e31a743197b520007872ff9576237bda97bd1b469c3d7"),
+    "small"=>("ggml-small.bin","1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b"),
+    "medium"=>("ggml-medium-q5_0.bin","19fea4b380c3a618ec4723c3eef2eb785ffba0d0538cf43f8f235e7b3b34220f"),
+    _=>("ggml-base-q5_1.bin","422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898"),
+} }
 pub fn is_offline_ready() -> bool {
     let Ok(root) = whisper_dir() else { return false };
-    root.join("whisper-cli.exe").is_file() && root.join("ggml-base.bin").is_file()
+    root.join("whisper-cli.exe").is_file() && (root.join("ggml-base.bin").is_file()||["tiny","base","small","medium"].iter().any(|tier|root.join(model_name(tier).0).is_file()))
 }
 
 pub fn stats_summary() -> String {
@@ -87,7 +97,7 @@ pub fn stats_summary() -> String {
         "не встановлено"
     };
     format!(
-        "Голосові ліміти за сьогодні (скидання о 00:00 UTC):\n\
+        "Локальні лічильники й програмні ліміти (00:00 UTC; не квоти акаунта):\n\
 1. Gemini: {}/{} використано (залишилось {})\n\
 2. Groq (whisper-large-v3-turbo): {}/{} (залишилось {})\n\
 3. Cloudflare Workers AI: {}/{} нейронів (залишилось {})\n\
@@ -101,18 +111,18 @@ pub fn stats_summary() -> String {
 }
 
 pub fn whisper_dir() -> Result<PathBuf, String> {
-    Ok(std::env::current_exe()
-        .map_err(|e| e.to_string())?
-        .with_file_name("whisper"))
+    let old=std::env::current_exe().map_err(|e|e.to_string())?.with_file_name("whisper");
+    Ok(if old.join("whisper-cli.exe").is_file(){old}else{base_dir().join("whisper")})
 }
 
-pub fn install_offline_whisper(on_progress: impl Fn(&str)) -> Result<(), String> {
+pub fn install_offline_whisper(tier:&str, on_progress: impl Fn(&str)) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     let dir = whisper_dir()?;
     fs::create_dir_all(&dir).map_err(|e| format!("Не вдалося створити папку whisper: {e}"))?;
 
     let exe = dir.join("whisper-cli.exe");
-    let model = dir.join("ggml-base.bin");
+    let (name, hash)=model_name(tier);
+    let model = dir.join(name);
 
     if !exe.is_file() {
         on_progress("Завантаження whisper.cpp для Windows…");
@@ -121,10 +131,9 @@ pub fn install_offline_whisper(on_progress: impl Fn(&str)) -> Result<(), String>
             .redirects(10)
             .timeout(Duration::from_secs(180))
             .build();
-        let urls = [
-            "https://github.com/ggml-org/whisper.cpp/releases/latest/download/whisper-bin-x64.zip",
-            "https://github.com/ggerganov/whisper.cpp/releases/latest/download/whisper-bin-x64.zip",
-        ];
+        let release:Value=agent.get("https://api.github.com/repos/ggml-org/whisper.cpp/releases/tags/b5454").set("User-Agent","HVK_AI_Bar/1.0").call().map_err(|e|format!("GitHub release: {e}"))?.into_json().map_err(|e|e.to_string())?;
+        let expected=release["assets"].as_array().and_then(|a|a.iter().find(|v|v["name"].as_str()==Some("whisper-bin-x64.zip"))).and_then(|v|v["digest"].as_str()).and_then(|s|s.strip_prefix("sha256:")).ok_or("Немає контрольної суми офіційного whisper.cpp")?;
+        let urls = ["https://github.com/ggml-org/whisper.cpp/releases/download/b5454/whisper-bin-x64.zip"];
         let mut downloaded = false;
         let mut last_err = String::new();
         for url in urls {
@@ -154,6 +163,9 @@ pub fn install_offline_whisper(on_progress: impl Fn(&str)) -> Result<(), String>
             return Err(format!("Не вдалося завантажити whisper-cli ({last_err})"));
         }
 
+        let mut file=fs::File::open(&zip_path).map_err(|e|e.to_string())?;let mut digest=Sha256::new();let mut buf=[0u8;65536];
+        loop{let n=file.read(&mut buf).map_err(|e|e.to_string())?;if n==0{break;}digest.update(&buf[..n]);}drop(file);
+        if format!("{:x}",digest.finalize())!=expected{let _=fs::remove_file(&zip_path);return Err("SHA-256 архіву whisper.cpp не збігається".into());}
         on_progress("Розпакування whisper.cpp…");
         let zip_s = zip_path.to_string_lossy().replace('\'', "''");
         let dir_s = dir.to_string_lossy().replace('\'', "''");
@@ -173,21 +185,23 @@ pub fn install_offline_whisper(on_progress: impl Fn(&str)) -> Result<(), String>
     }
 
     if !model.is_file() {
-        on_progress("Завантаження моделі ggml-base.bin (~142 МБ)…");
+        on_progress(&format!("Завантаження моделі {name}…"));
         let agent = ureq::AgentBuilder::new()
             .redirects(10)
             .timeout(Duration::from_secs(300))
             .build();
         let resp = agent
-            .get("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin")
+            .get(&format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{name}"))
             .set("User-Agent", "HVK_AI_Bar/1.0")
             .call()
             .map_err(|e| format!("Не вдалося завантажити ggml-base.bin: {e}"))?;
         let tmp = model.with_extension("bin.tmp");
         let mut reader = resp.into_reader();
         let mut out = fs::File::create(&tmp).map_err(|e| e.to_string())?;
-        std::io::copy(&mut reader, &mut out).map_err(|e| e.to_string())?;
-        drop(out);
+        let mut sha=Sha256::new();let mut buf=[0u8;65536];let mut total=0u64;let mut reported=0;
+        loop { let n=reader.read(&mut buf).map_err(|e|e.to_string())?;if n==0{break;} total+=n as u64;if total>600*1024*1024{return Err("Модель завелика".into())} sha.update(&buf[..n]);out.write_all(&buf[..n]).map_err(|e|e.to_string())?;if total/1048576>reported{reported=total/1048576;on_progress(&format!("{name}: {reported} МБ"));} }
+        out.sync_all().map_err(|e|e.to_string())?;drop(out);
+        if format!("{:x}",sha.finalize())!=hash {let _=fs::remove_file(&tmp);return Err("SHA-256 моделі не збігається".into());}
         fs::rename(tmp, &model).map_err(|e| e.to_string())?;
     }
 
@@ -214,6 +228,9 @@ fn base64_encode(input: &[u8]) -> String {
 #[derive(Clone, Debug)]
 pub struct VoiceConfig {
     pub offline: bool,
+    pub model: String,
+    pub threads: u32,
+    pub keep_audio: bool,
     pub gemini_api_key: String,
     pub gemini_model: String,
     pub groq_api_key: String,
@@ -222,188 +239,111 @@ pub struct VoiceConfig {
     pub cf_api_token: String,
 }
 
-#[link(name = "winmm")]
-extern "system" {
-    fn mciSendStringW(
-        lpsz_command: *const u16,
-        lpsz_return_string: *mut u16,
-        cch_return: u32,
-        hwnd_callback: isize,
-    ) -> u32;
-}
-
-fn mci(cmd: &str) -> u32 {
-    let w = wide(cmd);
-    unsafe { mciSendStringW(w.as_ptr(), std::ptr::null_mut(), 0, 0) }
-}
-
+pub fn recordings_dir() -> PathBuf { base_dir().join("recordings") }
+pub fn mic_devices() -> String { capture::devices() }
 enum VoiceCmd {
-    Start(PathBuf, u32, Sender<Result<(), String>>),
-    StopAndSave(PathBuf, Sender<Result<(), String>>),
-    Cancel(PathBuf),
-    Shutdown,
+    Start(PathBuf,u32,u32,u32,u32,Sender<Result<(),String>>),
+    Stop(Sender<Result<(),String>>), Cancel(PathBuf), Shutdown,
 }
-
 pub struct VoiceRecorder {
-    recording: Arc<AtomicBool>,
-    busy: Arc<AtomicBool>,
-    wav_path: PathBuf,
-    tx: Sender<VoiceCmd>,
+    recording: Arc<AtomicBool>, busy: Arc<AtomicBool>, path: Mutex<Option<PathBuf>>,
+    samples: Arc<AtomicU32>, level: Arc<AtomicU32>, max: AtomicU32, tx: Sender<VoiceCmd>,
 }
-
 impl VoiceRecorder {
     pub fn new() -> Self {
-        let (tx, rx) = mpsc::channel::<VoiceCmd>();
+        let (tx,rx)=mpsc::channel::<VoiceCmd>();
+        let samples=Arc::new(AtomicU32::new(0));let level=Arc::new(AtomicU32::new(0));
+        let n=samples.clone();let l=level.clone();
         thread::spawn(move || {
-            let mut active = false;
-            while let Ok(cmd) = rx.recv() {
-                match cmd {
-                    VoiceCmd::Start(path, mic, reply) => {
-                        let _ = fs::remove_file(&path);
-                        mci("close hvkrec");
-                        if mci("open new Type waveaudio Alias hvkrec") != 0 {
-                            let _ = reply.send(Err("Не вдалося відкрити мікрофон".into()));
-                            continue;
-                        }
-                        if mic > 0 && mci(&format!("set hvkrec input {}", mic - 1)) != 0 {
-                            mci("close hvkrec");
-                            let _ = reply.send(Err("Пристрій недоступний. Обери 0".into()));
-                            continue;
-                        }
-                        let _ = mci("set hvkrec bitspersample 16 samplespersec 16000 channels 1 alignment 2 bytespersec 32000");
-                        if mci("record hvkrec") != 0 {
-                            mci("close hvkrec");
-                            let _ = reply.send(Err("Не вдалося почати запис".into()));
-                            continue;
-                        }
-                        active = true;
-                        let _ = reply.send(Ok(()));
+            let mut active:Option<capture::Capture>=None;
+            while let Ok(cmd)=rx.recv() { match cmd {
+                VoiceCmd::Start(path,mic,gain,gate,seconds,reply)=>{
+                    if let Some(c)=active.take(){let _=c.finish();}
+                    n.store(0,Ordering::Release); l.store(0,Ordering::Release);
+                    match capture::Capture::start(&path,mic,gain,gate,seconds,n.clone(),l.clone()) {
+                        Ok(c)=>{active=Some(c); if reply.send(Ok(())).is_err(){if let Some(c)=active.take(){let _=c.finish();}}},
+                        Err(e)=>{let _=reply.send(Err(e));}
                     }
-                    VoiceCmd::StopAndSave(path, reply) => {
-                        if !active {
-                            let _ = reply.send(Err("Запис не активний".into()));
-                            continue;
-                        }
-                        let path_str = path.to_string_lossy().replace('"', "");
-                        let _ = mci("stop hvkrec");
-                        let save_rc = mci(&format!("save hvkrec \"{path_str}\""));
-                        let _ = mci("close hvkrec");
-                        active = false;
-                        if save_rc != 0 {
-                            let _ = reply.send(Err("Не вдалося зберегти запис".into()));
-                        } else {
-                            let _ = reply.send(Ok(()));
-                        }
-                    }
-                    VoiceCmd::Cancel(path) => {
-                        if active {
-                            let _ = mci("stop hvkrec");
-                            let _ = mci("close hvkrec");
-                            active = false;
-                        }
-                        let _ = fs::remove_file(&path);
-                    }
-                    VoiceCmd::Shutdown => {
-                        if active {
-                            let _ = mci("stop hvkrec");
-                            let _ = mci("close hvkrec");
-                        }
-                        break;
-                    }
-                }
-            }
+                },
+                VoiceCmd::Stop(reply)=>{let res=active.take().ok_or_else(||"Запис не активний".to_string()).and_then(|c|c.finish());let _=reply.send(res);},
+                VoiceCmd::Cancel(path)=>{if let Some(c)=active.take(){let _=c.finish();}let _=fs::remove_file(path);},
+                VoiceCmd::Shutdown=>{if let Some(c)=active.take(){let _=c.finish();}break;},
+            }}
         });
-
-        Self {
-            recording: Arc::new(AtomicBool::new(false)),
-            busy: Arc::new(AtomicBool::new(false)),
-            wav_path: base_dir().join("hvk_voice_tmp.wav"),
-            tx,
-        }
+        Self{recording:Arc::new(AtomicBool::new(false)),busy:Arc::new(AtomicBool::new(false)),path:Mutex::new(None),samples,level,max:AtomicU32::new(300),tx}
     }
-
-    pub fn is_recording(&self) -> bool {
-        self.recording.load(Ordering::Acquire)
+    pub fn is_recording(&self)->bool{self.recording.load(Ordering::Acquire)}
+    pub fn is_busy(&self)->bool{self.busy.load(Ordering::Acquire)}
+    pub fn seconds(&self)->u32{self.samples.load(Ordering::Acquire)/16000}
+    pub fn level(&self)->u32{self.level.load(Ordering::Relaxed)}
+    pub fn at_limit(&self)->bool{self.seconds()>=self.max.load(Ordering::Acquire)}
+    pub fn finish_on_exit(&self){if self.recording.swap(false,Ordering::AcqRel){let (tx,rx)=mpsc::channel();let _=self.tx.send(VoiceCmd::Stop(tx));let _=rx.recv_timeout(Duration::from_secs(5));}}
+    pub fn cancel(&self){if self.recording.swap(false,Ordering::AcqRel){if let Some(p)=self.path.lock().unwrap_or_else(|e|e.into_inner()).take(){let _=self.tx.send(VoiceCmd::Cancel(p));}}}
+    pub fn start(&self,mic:u32,gain:u32,gate:u32,seconds:u32)->Result<(),String>{
+        if self.is_recording(){return Ok(())} if self.is_busy(){return Err("Розпізнавання ще триває".into())}
+        let dir=recordings_dir();fs::create_dir_all(&dir).map_err(|e|e.to_string())?;
+        let now=SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
+        let p=dir.join(format!("voice-{now}-{}.wav",std::process::id()));
+        let (rtx,rrx)=mpsc::channel(); self.max.store(seconds,Ordering::Release);
+        self.tx.send(VoiceCmd::Start(p.clone(),mic,gain,gate,seconds,rtx)).map_err(|_|"Аудіопотік недоступний")?;
+        rrx.recv_timeout(Duration::from_secs(8)).map_err(|_|"Таймаут запуску мікрофона")??;
+        *self.path.lock().unwrap_or_else(|e|e.into_inner())=Some(p); self.recording.store(true,Ordering::Release);Ok(())
     }
-
-    pub fn cancel(&self) {
-        if self.recording.swap(false, Ordering::AcqRel) {
-            let _ = self.tx.send(VoiceCmd::Cancel(self.wav_path.clone()));
-        }
-    }
-
-    pub fn start(&self, mic: u32) -> Result<(), String> {
-        if self.is_recording() {
-            return Ok(());
-        }
-        if self.busy.load(Ordering::Acquire) {
-            return Err("Розпізнавання ще триває...".into());
-        }
-        let (rtx, rrx) = mpsc::channel();
-        self.tx
-            .send(VoiceCmd::Start(self.wav_path.clone(), mic, rtx))
-            .map_err(|_| "Аудіопотік недоступний".to_string())?;
-        let res = rrx
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap_or_else(|_| Err("Таймаут запуску мікрофона".into()));
-        if res.is_ok() {
-            self.recording.store(true, Ordering::Release);
-        }
-        res
-    }
-
-    pub fn stop_and_transcribe(
-        &self,
-        cfg: VoiceConfig,
-        lang: Lang,
-        valid: impl Fn() -> bool + Send + 'static,
-        on_done: impl FnOnce(Result<String, String>) + Send + 'static,
-    ) {
-        if !self.recording.swap(false, Ordering::AcqRel) {
-            return;
-        }
-        self.busy.store(true, Ordering::Release);
-        let path = self.wav_path.clone();
-        let tx = self.tx.clone();
-        let busy = Arc::clone(&self.busy);
-
-        thread::spawn(move || {
-            let (rtx, rrx) = mpsc::channel();
-            if tx.send(VoiceCmd::StopAndSave(path.clone(), rtx)).is_err() {
-                busy.store(false, Ordering::Release);
-                on_done(Err("Аудіопотік недоступний".into()));
-                return;
-            }
-            let save_res = rrx
-                .recv_timeout(Duration::from_secs(10))
-                .unwrap_or_else(|_| Err("Таймаут збереження запису".into()));
-            if let Err(err) = save_res {
-                let _ = fs::remove_file(&path);
-                busy.store(false, Ordering::Release);
-                on_done(Err(err));
-                return;
-            }
-            let res = if !valid() {
-                Err("Змінився фокус. Запис скасовано".into())
-            } else {
-                transcribe_with_fallback(&path, &cfg, lang, &valid)
-            };
-            let _ = fs::remove_file(&path);
-            busy.store(false, Ordering::Release);
-            on_done(res);
+    pub fn stop_and_transcribe(&self,cfg:VoiceConfig,lang:Lang,valid:impl Fn()->bool+Send+'static,on_done:impl FnOnce(Result<String,String>)+Send+'static){
+        if !self.recording.swap(false,Ordering::AcqRel){return;} self.busy.store(true,Ordering::Release);
+        let path=self.path.lock().unwrap_or_else(|e|e.into_inner()).take();let tx=self.tx.clone();let busy=self.busy.clone();
+        thread::spawn(move||{
+            let result=(||{
+                let p=path.as_ref().ok_or("Немає шляху запису")?;let (rtx,rrx)=mpsc::channel();
+                tx.send(VoiceCmd::Stop(rtx)).map_err(|_|"Аудіопотік недоступний")?;
+                rrx.recv_timeout(Duration::from_secs(60)).map_err(|_|"Таймаут збереження запису")??;
+                if !valid(){return Err("Фокус змінився. Аудіо збережено".into());}
+                let started=std::time::Instant::now();
+                let result=transcribe_long(p,&cfg,lang,&valid);
+                record_usage(p,started.elapsed().as_secs(),result.is_ok());result
+            })();
+            let result=result.map_err(|e:String|format!("{e}. Запис: папка recordings"));
+            if result.is_ok() && !cfg.keep_audio {if let Some(p)=path{let _=fs::remove_file(p);}}
+            on_done(result);busy.store(false,Ordering::Release);
         });
     }
 }
+impl Drop for VoiceRecorder {fn drop(&mut self){let _=self.tx.send(VoiceCmd::Shutdown);}}
 
-impl Drop for VoiceRecorder {
-    fn drop(&mut self) {
-        let _ = self.tx.send(VoiceCmd::Shutdown);
-        if !self.busy.load(Ordering::Acquire) {
-            let _ = fs::remove_file(&self.wav_path);
-        }
-    }
+fn transcribe_long(path:&Path,cfg:&VoiceConfig,lang:Lang,valid:&impl Fn()->bool)->Result<String,String>{
+    let mut wav=hound::WavReader::open(path).map_err(|e|e.to_string())?;
+    let spec=wav.spec();if spec.channels!=1||spec.sample_rate!=16000||spec.bits_per_sample!=16{return Err("Непідтримуваний WAV".into())}
+    const CHUNK: u32=300*16000;
+    if wav.duration()<=CHUNK {drop(wav);return transcribe_with_fallback(path,cfg,lang,valid);}
+    let mut remaining=wav.duration();let mut results=Vec::new();let mut index=0;
+    while remaining>0 {
+        if !valid(){return Err("Фокус змінився".into())}
+        let count=remaining.min(CHUNK);let part=path.with_extension(format!("part-{index}.wav"));
+        let write=(||{let mut writer=hound::WavWriter::create(&part,spec).map_err(|e|e.to_string())?;
+            for sample in wav.samples::<i16>().take(count as usize){writer.write_sample(sample.map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;}
+            writer.finalize().map_err(|e|e.to_string())})();
+        if let Err(e)=write{let _=fs::remove_file(&part);return Err(e);}
+        let result=transcribe_with_fallback(&part,cfg,lang,valid);let _=fs::remove_file(&part);results.push(result?);remaining-=count;index+=1;
+    } Ok(results.join(" "))
 }
 
+fn record_usage(path:&Path,latency:u64,success:bool){
+    let seconds=hound::WavReader::open(path).map(|w|w.duration() as u64/16000).unwrap_or(0);
+    let stats=base_dir().join("voice_history.json");
+    let mut data=fs::read_to_string(&stats).ok().and_then(|s|serde_json::from_str::<Value>(&s).ok()).unwrap_or_else(||json!({}));
+    if !data.is_object(){data=json!({});}
+    let key=current_utc_day().to_string();let day=data.as_object_mut().unwrap().entry(key).or_insert_with(||json!({}));
+    if !day.is_object(){*day=json!({});}
+    for (k,add) in [("recordings",1),("seconds",seconds),("success",u64::from(success)),("latency",latency)]{let n=day[k].as_u64().unwrap_or(0).saturating_add(add);day[k]=json!(n);}
+    if let Some(obj)=data.as_object_mut(){let cutoff=current_utc_day().saturating_sub(365);obj.retain(|k,_|k.parse::<u64>().unwrap_or(0)>=cutoff);}
+    let tmp=stats.with_extension("tmp");if fs::write(&tmp,data.to_string()).is_ok(){let _=fs::rename(tmp,stats);}
+}
+pub fn history_summary(days:u64)->String{
+    let data=fs::read_to_string(base_dir().join("voice_history.json")).ok().and_then(|s|serde_json::from_str::<Value>(&s).ok()).unwrap_or_default();
+    let (mut n,mut sec,mut ok,mut latency)=(0u64,0u64,0u64,0u64);
+    if let Some(obj)=data.as_object(){for (k,v) in obj{if k.parse::<u64>().unwrap_or(0)>=current_utc_day().saturating_sub(days.saturating_sub(1)){n+=v["recordings"].as_u64().unwrap_or(0);sec+=v["seconds"].as_u64().unwrap_or(0);ok+=v["success"].as_u64().unwrap_or(0);latency+=v["latency"].as_u64().unwrap_or(0);}}}
+    format!("{n} записів · {sec} с · {ok} успішно · {} с обробки у середньому",latency/n.max(1))
+}
 fn transcribe_with_fallback(
     path: &Path,
     cfg: &VoiceConfig,
@@ -411,7 +351,7 @@ fn transcribe_with_fallback(
     valid: &impl Fn() -> bool,
 ) -> Result<String, String> {
     if cfg.offline {
-        let res = local(path, lang);
+        let res = local(path, lang, &cfg.model, cfg.threads, valid);
         if res.is_ok() {
             let mut s = load_stats();
             s.offline_used += 1;
@@ -428,10 +368,9 @@ fn transcribe_with_fallback(
         if !valid() {
             return Err("Змінився фокус. Запис не надіслано".into());
         }
+        stats.gemini_used+=1;save_stats(&stats);
         match transcribe_gemini(path, &cfg.gemini_api_key, &cfg.gemini_model, lang) {
             Ok(text) => {
-                stats.gemini_used += 1;
-                save_stats(&stats);
                 return Ok(text);
             }
             Err(e) => errors.push(format!("Gemini: {e}")),
@@ -443,10 +382,9 @@ fn transcribe_with_fallback(
         if !valid() {
             return Err("Змінився фокус. Запис не надіслано".into());
         }
+        stats.groq_used+=1;save_stats(&stats);
         match transcribe_groq(path, &cfg.groq_api_key, &cfg.groq_model, lang) {
             Ok(text) => {
-                stats.groq_used += 1;
-                save_stats(&stats);
                 return Ok(text);
             }
             Err(e) => errors.push(format!("Groq: {e}")),
@@ -475,7 +413,7 @@ fn transcribe_with_fallback(
     if !valid() {
         return Err("Змінився фокус. Запис скасовано".into());
     }
-    match local(path, lang) {
+    match local(path, lang, &cfg.model, cfg.threads, valid) {
         Ok(text) => {
             stats.offline_used += 1;
             save_stats(&stats);
@@ -501,7 +439,7 @@ fn transcribe_gemini(
     if audio.len() < 1024 {
         return Err("Запис занадто короткий".into());
     }
-    if audio.len() > 18 * 1024 * 1024 {
+    if audio.len() > 14 * 1024 * 1024 {
         return Err("Завеликий запис для Gemini".into());
     }
     let b64 = base64_encode(&audio);
@@ -523,7 +461,7 @@ fn transcribe_gemini(
         model.trim()
     );
     let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(180))
         .build();
     let resp = agent
         .post(&url)
@@ -598,7 +536,7 @@ fn transcribe_groq(
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
     let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(180))
         .build();
     let resp = agent
         .post("https://api.groq.com/openai/v1/audio/transcriptions")
@@ -657,7 +595,7 @@ fn transcribe_cloudflare(
         account_id.trim()
     );
     let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(25))
+        .timeout(Duration::from_secs(180))
         .build();
     let resp = agent
         .post(&url)
@@ -685,11 +623,12 @@ fn transcribe_cloudflare(
     }
 }
 
-fn local(path: &Path, lang: Lang) -> Result<String, String> {
+fn local(path: &Path, lang: Lang, tier:&str, threads:u32, valid:&impl Fn()->bool) -> Result<String, String> {
     use std::os::windows::process::CommandExt;
     let root = whisper_dir()?;
     let exe = root.join("whisper-cli.exe");
-    let model = root.join("ggml-base.bin");
+    let model = root.join(model_name(tier).0);
+    let model=if tier=="base"&&!model.exists()&&root.join("ggml-base.bin").is_file(){root.join("ggml-base.bin")}else{model};
     if !exe.is_file() || !model.is_file() {
         return Err("Встанови офлайн-голос у Налаштування → Голос".into());
     }
@@ -704,6 +643,7 @@ fn local(path: &Path, lang: Lang) -> Result<String, String> {
         .arg(model)
         .arg("-f")
         .arg(path)
+        .arg("-t").arg(threads.clamp(1,32).to_string())
         .args(["-l", if lang == Lang::Uk { "uk" } else { "en" }, "-nt", "-otxt", "-of"])
         .arg(path)
         .spawn()
@@ -713,7 +653,7 @@ fn local(path: &Path, lang: Lang) -> Result<String, String> {
         if let Ok(Some(s)) = child.try_wait() {
             break s.success();
         }
-        if start.elapsed().as_secs() > 90 {
+        if !valid() || start.elapsed().as_secs() > 1800 {
             let _ = child.kill();
             let _ = child.wait();
             break false;
@@ -740,7 +680,7 @@ fn cancelled_audio_never_posts() {
     let p = std::env::temp_dir().join(format!("hvk-cancel-{}.wav", std::process::id()));
     fs::write(&p, [0u8; 2048]).unwrap();
     let cfg = VoiceConfig {
-        offline: false,
+        offline: false, model:"base".into(),threads:4,keep_audio:true,
         gemini_api_key: "dummy".into(),
         gemini_model: "gemini-3.5-flash-lite".into(),
         groq_api_key: String::new(),
@@ -751,4 +691,16 @@ fn cancelled_audio_never_posts() {
     let result = transcribe_with_fallback(&p, &cfg, Lang::Uk, &|| false);
     fs::remove_file(p).unwrap();
     assert!(result.unwrap_err().contains("не надіслано"));
+}
+
+#[test]
+fn long_wav_roundtrip(){
+    for seconds in [60u32,300,600]{
+        let p=std::env::temp_dir().join(format!("hvk-long-{}-{seconds}.wav",std::process::id()));
+        let spec=hound::WavSpec{channels:1,sample_rate:16000,bits_per_sample:16,sample_format:hound::SampleFormat::Int};
+        let mut w=hound::WavWriter::create(&p,spec).unwrap();
+        for _ in 0..seconds*16000{w.write_sample(0i16).unwrap();}w.finalize().unwrap();
+        let r=hound::WavReader::open(&p).unwrap();assert_eq!(r.duration(),seconds*16000);drop(r);
+        assert_eq!(fs::metadata(&p).unwrap().len(),44+seconds as u64*32000);fs::remove_file(p).unwrap();
+    }
 }

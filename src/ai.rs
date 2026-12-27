@@ -45,6 +45,7 @@ impl AiClient {
         self: &Arc<Self>,
         api_key: String,
         model: String,
+        openrouter:bool,
         recent_words: Vec<String>,
         existing_local: Vec<String>,
         num_suggestions: usize,
@@ -112,22 +113,26 @@ impl AiClient {
                 let mut fetched = Vec::new();
                 if req_counter.load(Ordering::Acquire)!=req_id{return}
                 if !crate::overlay::cloud_target(target,page){return}
-                let response = client
-                    .agent
-                    .post(&url)
-                    .set("x-goog-api-key", api_key.trim())
-                    .send_json(payload);
+                let response = if openrouter {
+                    client.agent.post("https://openrouter.ai/api/v1/chat/completions")
+                    .set("Authorization",&format!("Bearer {}",api_key.trim()))
+                    .send_json(json!({"model":"openrouter/free","messages":[{"role":"user","content":prompt}],"max_tokens":100,"temperature":0.3}))
+                }else{client.agent.post(&url).set("x-goog-api-key",api_key.trim()).send_json(payload)};
                 if let Err(ref error)=response{
                     let code=match error{ureq::Error::Status(n,_)=>*n,_=>0};
                     client.pause.store(now+if code==429{60}else if code==0{5}else{15},Ordering::Release);
-                    if let Ok(mut s)=client.status.lock(){*s=match code{429=>"Ліміт Gemini — пауза 60 с".into(),0=>"Тимчасово немає зв'язку з Gemini (повтор за 5 с)".into(),_=>format!("Gemini HTTP {code}")}}
+                    if let Ok(mut s)=client.status.lock(){*s=match code{429=>"Ліміт AI — пауза 60 с".into(),0=>"Тимчасово немає зв'язку з Gemini (повтор за 5 с)".into(),_=>format!("AI HTTP {code}")}}
                     return
                 }
                 if let Ok(resp)=response {
                     if let Ok(mut s)=client.status.lock(){*s="Gemini відповідає".into()}
                     if resp.status() == 200 {
                         if let Ok(val) = resp.into_json::<Value>() {
-                            if let Some(parts) = val
+                            if openrouter {
+                                if let Some(raw)=val.pointer("/choices/0/message/content").and_then(Value::as_str){
+                                    for tok in raw.split([',',';','\n']){let w=clean_ai_token(tok);if tok.split_whitespace().count()==1&&detect_lang(&w)==lang&&crate::text::valid_len(&w)&&!w.is_empty(){fetched.push(w);}}
+                                }
+                            } else if let Some(parts) = val
                                 .get("candidates")
                                 .and_then(Value::as_array)
                                 .and_then(|c| c.first())

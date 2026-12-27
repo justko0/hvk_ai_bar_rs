@@ -511,7 +511,7 @@ impl SwiftPredictor {
         let start = context.len().saturating_sub(5).max(context.iter().rposition(|w| w == BOS).unwrap_or(0));
         let ctx = &context[start..];
         let mut dist: HashMap<String, f64> = HashMap::new();
-        for &(n, wt) in &[(3usize, 0.5f64), (2, 0.3), (1, 0.2)] {
+        for &(n, wt) in &[(5usize,0.4f64),(4,0.28),(3,0.22),(2,0.12),(1,0.08)] {
             if ctx.len() < n {
                 continue;
             }
@@ -811,16 +811,16 @@ impl SwiftPredictor {
             ranked.truncate(pool_size);
         }
         ranked.sort_by(compare);
-        if self.corrections_enabled && p_chars.len() >= 3 && p_chars.len() <= 36 && !freq.contains_key(&p) {
+        if self.corrections_enabled && p_chars.len() >= 2 && p_chars.len() <= 36 && !freq.contains_key(&p) {
             let mut fixes: Vec<_> = self.corrections(&p_chars, lang).into_iter()
                 .filter(|w| !w.starts_with(&p))
                 .map(|w| (score_of(&w)+6000.0*self.model.preference(&p,&w)+if quality::adjacent(&p_chars,&w){850.0}else{0.0}, w)).collect();
             fixes.sort_by(compare);
-            if let Some((score, word)) = fixes.into_iter().next() {
-                let position = if ranked.is_empty() || score > ranked[0].0 + 1500.0 { 0 } else { 1 };
-                ranked.insert(position, (score, word));
-                ranked.truncate(pool_size);
+            for (score,word) in fixes.into_iter().take(3){
+                if p_chars.len()==2 && !ranked.is_empty() && score < ranked[0].0+1500.0 {continue;}
+                if !ranked.iter().any(|(_,w)|w==&word){ranked.push((score,word));}
             }
+            ranked.sort_by(compare);ranked.truncate(pool_size);
         }
         let prev=context_words.last().map(String::as_str).unwrap_or("");
         let hour=quality::hour();
@@ -843,6 +843,7 @@ impl SwiftPredictor {
                 if seen.contains(&w) {
                     continue;
                 }
+                let lw=w.chars().count();if lw.abs_diff(lp)>max_d && lw<=lp{continue;}
                 let wc: Vec<char> = w.chars().collect();
                 let lw = wc.len();
                 let mut d_opt = None;
@@ -881,7 +882,7 @@ impl SwiftPredictor {
             results.truncate(limit);
         }
         results.retain(|w|!self.model.blocked.contains(&adaptive::first(w)));
-        if self.corrections_enabled && p_chars.len() >= 3 && !self.is_known(&p) {
+        if self.corrections_enabled && p_chars.len() >= 2 && !self.is_known(&p) {
             if let Some(other) = adaptive::layout(&p) {
                 if self.is_known(&other) && !self.model.blocked.contains(&other) {
                     results.insert(0,self.fmt(&other,is_cap));
@@ -891,6 +892,7 @@ impl SwiftPredictor {
         if let Some(expansion) = self.model.shortcuts.get(&p) {
             if !self.model.blocked.contains(&adaptive::first(expansion)) { results.insert(0,expansion.clone()); }
         }
+        let mut unique=HashSet::new();results.retain(|s|unique.insert(clean_token(s)));
         results.truncate(limit);
         results
     }
@@ -950,7 +952,7 @@ mod tests {
             assert_eq!(early[0], "привіт");
             assert!(!early.iter().any(|w| w == "призма"));
             assert_eq!(p.get_prefix_matches("приз", &[], 1, false), vec!["призма"]);
-            for typo in ["пивіт", "приивіт", "привит", "првиіт", "оривіт", "ривіт"] {
+            for typo in ["пивіт", "приивіт", "привит", "првиіт", "оривіт", "ривіт", "првіт", "пирвіт", "привіь", "ghbdsn"] {
                 assert_eq!(p.get_prefix_matches(typo, &[], 1, false), vec!["привіт"], "{typo}");
             }
             p.learn_edit("привт","привіт");

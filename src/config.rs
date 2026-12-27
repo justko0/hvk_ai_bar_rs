@@ -24,12 +24,21 @@ pub struct Config {
     pub corrections:bool,
     pub min_prefix:usize,
     pub mic:u32,
+    pub mic_gain:u32,
+    pub noise_gate:u32,
+    pub voice_seconds:u32,
+    pub voice_model:String,
+    pub voice_threads:u32,
+    pub voice_send:bool,
+    pub keep_audio:bool,
     pub profile: String,
     pub groq_api_key: String,
     pub groq_model: String,
     pub cf_account_id: String,
     pub cf_api_token: String,
     pub gemini_enabled: bool,
+    pub openrouter_enabled:bool,
+    pub openrouter_key:String,
     pub gemini_api_key: String,
     pub gemini_model: String,
     pub ua_dict_path: String,
@@ -44,12 +53,14 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             offline:false,exclude:String::new(),threshold:65,opacity:255,accent:0x99ffcc,corrections:true,min_prefix:2,mic:0,
+            mic_gain:100,noise_gate:0,voice_seconds:300,voice_model:"base".into(),voice_threads:4,voice_send:false,keep_audio:true,
             profile: "personal".into(),
             groq_api_key: String::new(),
             groq_model: "whisper-large-v3-turbo".into(),
             cf_account_id: String::new(),
             cf_api_token: String::new(),
             gemini_enabled: false,
+            openrouter_enabled:false,openrouter_key:String::new(),
             gemini_api_key: String::new(),
             gemini_model: "gemini-3.5-flash-lite".to_string(),
             ua_dict_path: String::new(),
@@ -107,6 +118,7 @@ pub fn load_config() -> Config {
     cfg.gemini_api_key=vault::read("Gemini");
     cfg.groq_api_key=vault::read("Groq");
     cfg.cf_api_token=vault::read("Cloudflare");
+    cfg.openrouter_key=vault::read("OpenRouter");
     let mut legacy=false;
     let path = config_path();
     let Ok(raw) = fs::read_to_string(&path) else {
@@ -139,6 +151,13 @@ pub fn load_config() -> Config {
             "opacity" => cfg.opacity=val.parse::<u8>().unwrap_or(255).max(100),
             "accent" => cfg.accent=u32::from_str_radix(val,16).unwrap_or(0x99ffcc),
             "mic" => cfg.mic=val.parse().unwrap_or(0),
+            "mic_gain" => cfg.mic_gain=val.parse::<u32>().unwrap_or(100).clamp(25,300),
+            "noise_gate" => cfg.noise_gate=val.parse::<u32>().unwrap_or(0).min(100),
+            "voice_seconds" => cfg.voice_seconds=val.parse::<u32>().ok().filter(|v|[60,300,600].contains(v)).unwrap_or(300),
+            "voice_model" if ["tiny","base","small","medium"].contains(&val) => cfg.voice_model=val.into(),
+            "voice_threads" => cfg.voice_threads=val.parse::<u32>().unwrap_or(4).clamp(1,32),
+            "voice_send" => cfg.voice_send=val=="1",
+            "keep_audio" => cfg.keep_audio=val!="0",
             "corrections" => cfg.corrections=val!="0",
             "min_prefix" => cfg.min_prefix=val.parse::<usize>().unwrap_or(2).clamp(1,4),
             "profile" if val=="work" => cfg.profile=val.into(),
@@ -147,6 +166,7 @@ pub fn load_config() -> Config {
             "cf_account_id" => cfg.cf_account_id = val.into(),
             "cf_api_token" if !val.is_empty() => { legacy = true; cfg.cf_api_token = val.into(); },
             "gemini_enabled" => cfg.gemini_enabled = val == "1",
+            "openrouter_enabled" => cfg.openrouter_enabled=val=="1",
             "gemini_api_key" if !val.is_empty()=>{legacy=true;cfg.gemini_api_key=val.into();},
             "gemini_model" if !val.is_empty() => cfg.gemini_model = val.to_string(),
             "ua_dict_path" => cfg.ua_dict_path = val.to_string(),
@@ -172,13 +192,13 @@ pub fn load_config() -> Config {
 }
 
 pub fn save_config(cfg: &Config) -> std::io::Result<()> {
-    for (name,key) in [("Groq",&cfg.groq_api_key),("Gemini",&cfg.gemini_api_key),("Cloudflare",&cfg.cf_api_token)] {
+    for (name,key) in [("Groq",&cfg.groq_api_key),("Gemini",&cfg.gemini_api_key),("Cloudflare",&cfg.cf_api_token),("OpenRouter",&cfg.openrouter_key)] {
         if !key.is_empty() && vault::read(name)!=*key {vault::store(name,key)?;}
     }
     let content = format!(
         "[SETTINGS]\n\
-offline = {}\nexclude = {}\nthreshold = {}\nopacity = {}\naccent = {:06x}\nmic = {}\ncorrections = {}\nmin_prefix = {}\nprofile = {}\ngroq_model = {}\ncf_account_id = {}\n\
-gemini_enabled = {}\n\
+offline = {}\nexclude = {}\nthreshold = {}\nopacity = {}\naccent = {:06x}\nmic = {}\nmic_gain = {}\nnoise_gate = {}\nvoice_seconds = {}\nvoice_model = {}\nvoice_threads = {}\nvoice_send = {}\nkeep_audio = {}\ncorrections = {}\nmin_prefix = {}\nprofile = {}\ngroq_model = {}\ncf_account_id = {}\n\
+gemini_enabled = {}\nopenrouter_enabled = {}\n\
 gemini_model = {}\n\
 ua_dict_path = {}\n\
 en_dict_path = {}\n\
@@ -186,8 +206,8 @@ bar_height = {}\n\
 num_suggestions = {}\n\
 learn_enabled = {}\n\
 smart_punct = {}\n",
-        cfg.offline as u8,cfg.exclude,cfg.threshold,cfg.opacity,cfg.accent,cfg.mic,cfg.corrections as u8,cfg.min_prefix,cfg.profile,cfg.groq_model,cfg.cf_account_id,
-        u8::from(cfg.gemini_enabled),
+        cfg.offline as u8,cfg.exclude,cfg.threshold,cfg.opacity,cfg.accent,cfg.mic,cfg.mic_gain,cfg.noise_gate,cfg.voice_seconds,cfg.voice_model,cfg.voice_threads,cfg.voice_send as u8,cfg.keep_audio as u8,cfg.corrections as u8,cfg.min_prefix,cfg.profile,cfg.groq_model,cfg.cf_account_id,
+        u8::from(cfg.gemini_enabled),u8::from(cfg.openrouter_enabled),
         cfg.gemini_model,
         cfg.ua_dict_path,
         cfg.en_dict_path,

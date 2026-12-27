@@ -93,6 +93,11 @@ impl Model {
     pub fn counts(&self)->(u64,u64){
         (self.value("stats:chosen") as u64,self.value("stats:shown") as u64)
     }
+    pub fn record_usage(&mut self,typed:&str,chosen:&str){
+        let saved=chosen.chars().count().saturating_sub(typed.chars().count()) as f64;
+        self.put("stats:saved".into(),self.value("stats:saved")+saved);
+        if typed.is_empty(){self.put("stats:next".into(),self.value("stats:next")+1.0);}else if !first(chosen).starts_with(&clean_token(typed)){self.put("stats:fixes".into(),self.value("stats:fixes")+1.0);}
+    }
     pub fn record(&mut self,center:bool){
         self.put("stats:chosen".into(),self.value("stats:chosen")+1.0);
         if center {self.put("stats:center".into(),self.value("stats:center")+1.0);}
@@ -117,7 +122,7 @@ impl Model {
         let n=self.value("metric:samples");
         let rate=|k:&str|100.0*self.value(k)/n.max(1.0);
         let (clicks,shown)=self.counts();
-        format!("Введено вручну після двох літер: {n}\nTop-1: {:.1}%   Top-3: {:.1}%\nВиборів: {clicks} • Показів: {shown}\nCTR: {:.1}%",rate("metric:one"),rate("metric:three"),100.0*clicks as f64/shown.max(1) as f64)
+        format!("Введено вручну після двох літер: {n}\nTop-1: {:.1}%   Top-3: {:.1}%\nВиборів: {clicks} • Показів: {shown}\nCTR: {:.1}%\nНаступних слів: {} • Виправлень: {}\nЗекономлено символів (оцінка): {}",rate("metric:one"),rate("metric:three"),100.0*clicks as f64/shown.max(1) as f64,self.value("stats:next") as u64,self.value("stats:fixes") as u64,self.value("stats:saved") as u64)
     }
     pub fn rerank(&self,list:&mut Vec<String>,prev:&str){
         list.retain(|s| !self.blocked.contains(&first(s)));

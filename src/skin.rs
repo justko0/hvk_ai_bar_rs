@@ -6,13 +6,16 @@ use std::cell::Cell;
 
 pub const W:i32=880;
 pub const H:i32=640;
-pub const NAV:[(&str,&str,&str);6]=[
+pub const NAV:[(&str,&str,&str);9]=[
     ("\u{e765}","Підказки","Вибери, як клавіатура доповнює твої слова."),
     ("\u{e790}","Вигляд","Зміни вигляд панелі та переглянь результат."),
     ("\u{e82d}","Словники","Керуй словниками й пам’яттю поточного профілю."),
-    ("\u{e720}","Голос і API","Ланцюжок: 1. Gemini → 2. Groq → 3. Cloudflare → 4. Офлайн."),
+    ("\u{e720}","Голос і API","Локальні ліміти: Gemini → Groq → Cloudflare → Офлайн."),
     ("\u{e72e}","Приватність","Визнач, у яких програмах підказки мають бути вимкнені."),
     ("\u{e713}","Система","Запуск, файли програми та діагностика."),
+    ("\u{e720}","Мікрофон","Чутливість, тривалість, запис та локальна модель."),
+    ("\u{e9d2}","Статистика","Результати локальної моделі й голосового введення."),
+    ("\u{e774}","Додатковий AI","OpenRouter: безкоштовний альтернативний API."),
 ];
 pub const COLORS:[u32;5]=[0x99ffcc,0x4fc3f7,0xc792ea,0xffbb82,0xff8fa3];
 pub const BASE:u32=0x161618;
@@ -26,6 +29,8 @@ const TRACK_BG:u32=0x2f2f35;
 
 thread_local!{
     pub static PAGE:Cell<usize>=const{Cell::new(0)};
+    pub static PRED_STATS:std::cell::RefCell<String>=const{std::cell::RefCell::new(String::new())};
+    pub static VOICE_STATS:std::cell::RefCell<Vec<String>>=const{std::cell::RefCell::new(Vec::new())};
     pub static SCALE:Cell<f32>=const{Cell::new(1.0)};
     pub static HOVER:Cell<HWND>=const{Cell::new(0)};
     pub static EDIT_FONT:Cell<isize>=const{Cell::new(0)};
@@ -89,6 +94,8 @@ pub fn fields(page:usize)->&'static [(i32,i32,&'static str)]{
             (18,6,"Поріг Gemini (0–100%)"),(22,7,"Індекс мікрофона (0–128)"),
         ],
         4=>&[(21,1,"Винятки")],
+        6=>&[(25,0,"Чутливість (%) · 25–300"),(26,1,"Шумовий поріг (0–100)"),(27,2,"Максимум: 60 / 300 / 600 секунд"),(28,3,""),(29,4,"Потоки CPU · 1–32")],
+        8=>&[(30,0,"OpenRouter API Key")],
         _=>&[]
     }
 }
@@ -162,11 +169,18 @@ unsafe fn body(h:HWND,d:HDC){
         label(d,rect(COL1_X+128,492,160,18),"Мікрофон (0–128)",SUB,12,0,false);
         let f22=windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus()==GetDlgItem(h,22);
         rounded(d,rect(COL1_X+128,512,110,28),DARK,if f22{a}else{EDGE},6);
+    }else if page==7{
+        rounded(d,rect(LEFT,96,WIDTH,216),CARD_BG,CARD_EDGE,12);
+        label(d,rect(LEFT+16,103,WIDTH-32,26),"Прогнозування · профіль",a,16,1,false);
+        PRED_STATS.with(|p|for (i,line) in p.borrow().lines().take(7).enumerate(){label(d,rect(LEFT+16,137+22*i as i32,WIDTH-32,22),line,TEXT_COLOR,14,0,false);});
+        rounded(d,rect(LEFT,322,WIDTH,148),CARD_BG,CARD_EDGE,12);
+        label(d,rect(LEFT+16,330,WIDTH-32,25),"Голос · історія",a,16,1,false);
+        VOICE_STATS.with(|p|for (i,line) in p.borrow().iter().enumerate(){label(d,rect(LEFT+16,361+i as i32*30,WIDTH-32,27),&format!("{}: {line}",["Сьогодні","7 днів","30 днів"][i]),TEXT_COLOR,13,0,false);});
     }else{
         for &(id,row,title) in fields(page){
             let top=y(row);
             rounded(d,rect(LEFT,top,WIDTH,52),CARD_BG,CARD_EDGE,10);
-            let long=id==21;
+            let long=matches!(id,21|30);
             label(d,rect(LEFT+16,top,if long{148}else{340},52),title,TEXT_COLOR,14,0,false);
             if id!=15{
                 let (x,w)=if long{(400,WIDTH-192)}else{(LEFT+WIDTH-108,92)};
@@ -195,10 +209,12 @@ unsafe fn body(h:HWND,d:HDC){
             0=>"Найімовірніший варіант з’являється посередині.",
             1=>"Власний колір можна ввести шістьма цифрами HEX.",
             2=>"Експорт може містити приватні слова й фрази.",
+            6=>"Моделі: tiny (швидка), base, small, medium (точніша).",
+            8=>"Безкоштовні моделі мають змінні ліміти; текст надсилається лише за згодою.",
             4=>"Назви програм розділяй крапкою з комою, наприклад mail.exe;chat.exe.",
             _=>"Конфігурацію та словники можна перечитати без перезапуску.",
         };
-        label(d,rect(LEFT,470,WIDTH,26),hint,SUB,13,0,false);
+        if page!=6{label(d,rect(LEFT,470,WIDTH,26),hint,SUB,13,0,false);}
     }
 
     // Bottom footer bar
@@ -234,7 +250,7 @@ pub unsafe fn draw(h:HWND,l:LPARAM){
     let bg=if it.state&1!=0{0x44444c}else if hover{BTN_HOVER}else{CARD_BG};
     let focus=it.state&16!=0;
     let edge=if focus{a}else{CARD_EDGE};
-    let nav=(200..206).contains(&id);
+    let nav=(200..209).contains(&id);
     let side=nav||id==super::super::MENU_PROFILE as i32;
     let in_card=matches!(id,32|41|1015|1105|1106);
     fill(d,r,if side{SIDE_BG}else if in_card{CARD_BG}else{BASE});
@@ -249,7 +265,7 @@ pub unsafe fn draw(h:HWND,l:LPARAM){
         if active{rounded(d,rect(2,10,3,22),a,a,2);}
         label(d,rect(10,0,26,height),if nav{NAV[(id-200) as usize].0}else{"\u{e77b}"},if active{a}else{SUB},16,2,true);
         label(d,rect(44,0,w-50,height),&text,c,14,if active{1}else{0},false);
-    }else if (31..=34).contains(&id){
+    }else if (31..=37).contains(&id){
         let toggle_bg=if id==32{CARD_BG}else{bg};
         let toggle_edge=if id==32{CARD_BG}else{edge};
         rounded(d,r,toggle_bg,toggle_edge,9);
@@ -279,7 +295,9 @@ pub unsafe fn draw(h:HWND,l:LPARAM){
         let c=if primary{if hover{0xbaffdc}else{a}}else{bg};
         rounded(d,r,c,if primary&&!focus{a}else{edge},9);
         label(d,r,&text,if primary{DARK}else{TEXT_COLOR},14,1,true);
-    }else if matches!(id,41|1015|1105|1106){
+    }else if (80..=83).contains(&id){
+        let selected=field(h,28)==text;rounded(d,r,if selected{a}else{DARK},if selected{a}else{edge},8);label(d,r,&text,if selected{DARK}else{TEXT_COLOR},13,1,true);
+    }else if matches!(id,41|1015|1105|1106|70..=79){
         let c=if hover{0x36363e}else{0x2b2b31};
         rounded(d,r,c,edge,8);
         let tint=match id{1015|41=>a,_=>TEXT_COLOR};
@@ -296,7 +314,7 @@ pub unsafe fn refresh(h:HWND){
     InvalidateRect(h,ptr::null(),0);
     let mut c=GetWindow(h,GW_CHILD);
     while c!=0{
-        if GetDlgCtrlID(c)>24{InvalidateRect(c,ptr::null(),0);}
+        if GetDlgCtrlID(c)>30{InvalidateRect(c,ptr::null(),0);}
         c=GetWindow(c,GW_HWNDNEXT);
     }
 }
@@ -305,7 +323,7 @@ pub unsafe fn hover(h:HWND){
     let mut p=POINT{x:0,y:0};
     GetCursorPos(&mut p);
     let mut target=WindowFromPoint(p);
-    if GetParent(target)!=h||GetDlgCtrlID(target)<=24{target=0}
+    if GetParent(target)!=h||GetDlgCtrlID(target)<=30{target=0}
     let last=HOVER.replace(target);
     if last!=target{
         for c in [last,target]{if c!=0{InvalidateRect(c,ptr::null(),0);}}
