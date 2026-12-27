@@ -43,7 +43,7 @@ thread_local!{
 pub fn px(n:i32)->i32{(n as f32*SCALE.get()).round() as i32}
 pub fn rect(x:i32,y:i32,w:i32,h:i32)->RECT{RECT{left:px(x),top:px(y),right:px(x+w),bottom:px(y+h)}}
 pub unsafe fn font(size:i32,bold:bool,icon:bool)->isize{
-    CreateFontW(-px(size),0,0,0,if bold{600}else{400},0,0,0,1,0,0,5,0,
+    CreateFontW(-((size as f32*SCALE.get()*1.10).round() as i32).max(9),0,0,0,if bold{600}else{400},0,0,0,1,0,0,5,0,
         wide(if icon{"Segoe MDL2 Assets"}else{"Segoe UI"}).as_ptr())
 }
 fn bgr(col:u32)->u32{col.swap_bytes()>>8}

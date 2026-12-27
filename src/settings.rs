@@ -9,7 +9,7 @@ unsafe fn field(h:HWND,id:i32)->String{
     String::from_utf16_lossy(&b[..n as usize]).trim().into()
 }
 unsafe fn checked(h:HWND,id:i32)->bool{GetWindowLongPtrW(GetDlgItem(h,id),GWLP_USERDATA)==1}
-unsafe fn note(h:HWND,s:&str){MessageBoxW(h,wide(s).as_ptr(),wide("HVK AI Bar").as_ptr(),MB_OK);}
+unsafe fn note(h:HWND,s:&str){MessageBoxW(h,wide(s).as_ptr(),wide("HVK AI Bar").as_ptr(),MB_OK|MB_TOPMOST|MB_SETFOREGROUND);}
 fn model(s:&str)->bool{!s.is_empty() && s.len()<100 && s.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-".contains(&b))}
 unsafe fn values(h:HWND,mut c:Config)->Result<Config,&'static str>{
     c.gemini_api_key=field(h,11);c.groq_api_key=field(h,13);
@@ -29,7 +29,7 @@ unsafe fn values(h:HWND,mut c:Config)->Result<Config,&'static str>{
     c.mic_gain=num(25,25,300)? as u32;c.noise_gate=num(26,0,100)? as u32;
     c.voice_seconds=num(27,60,600)? as u32;if ![60,300,600].contains(&c.voice_seconds){return Err("Тривалість: 60, 300 або 600 секунд")}
     c.voice_model=field(h,28).to_lowercase();if !["tiny","base","small","medium"].contains(&c.voice_model.as_str()){return Err("Модель: tiny, base, small або medium")}
-    c.voice_threads=num(29,1,32)? as u32;c.voice_send=checked(h,35);
+    c.voice_threads=num(29,1,32)? as u32;c.voice_send=checked(h,35);c.voice_polish=checked(h,36);
     c.openrouter_key=field(h,30);c.openrouter_enabled=checked(h,37)&&!c.openrouter_key.is_empty();
     c.corrections=checked(h,31);c.offline=checked(h,32);
     c.smart_punct=checked(h,33);c.learn_enabled=checked(h,34);
@@ -88,7 +88,7 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
     if msg==WM_COMMAND && w>>16==0 {
         let id=w&65535;
         if (200..209).contains(&id){switch(h,id-200);return 0}
-        if matches!(id,31..=35|37){
+        if (31..=37).contains(&id){
             let b=GetDlgItem(h,id as i32);
             SetWindowLongPtrW(b,GWLP_USERDATA,(!checked(h,id as i32))as isize);
             DIRTY.set(true);refresh(h);return 0
@@ -144,6 +144,7 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
             if c.openrouter_enabled && (!old.openrouter_enabled||old.openrouter_key!=c.openrouter_key) && MessageBoxW(h,wide("OpenRouter отримуватиме до 8 останніх слів за низької впевненості локального прогнозу. Дозволити?").as_ptr(),wide("OpenRouter").as_ptr(),MB_YESNO|MB_DEFBUTTON2)!=IDYES{return 0}
             if !c.offline && (old.offline||c.groq_api_key!=old.groq_api_key||c.gemini_api_key!=old.gemini_api_key||c.cf_api_token!=old.cf_api_token) && (!c.groq_api_key.is_empty()||!c.gemini_api_key.is_empty()||!c.cf_api_token.is_empty()) &&
                 MessageBoxW(h,wide("За натисканням мікрофона аудіо може надсилатися налаштованим Gemini, Groq або Cloudflare. Дозволити?").as_ptr(),wide("Голос").as_ptr(),MB_YESNO|MB_DEFBUTTON2)!=IDYES{return 0}
+            if c.voice_polish && !old.voice_polish && MessageBoxW(h,wide("У хмарному режимі Gemini може отримати розпізнаний текст для виправлення помилок. Офлайн-режим не надсилає текст. Дозволити?").as_ptr(),wide("AI-корекція диктування").as_ptr(),MB_YESNO|MB_DEFBUTTON2)!=IDYES{return 0}
             if config::save_config(&c).is_err(){note(h,"Не вдалося записати конфігурацію або ключі");return 0}
             for (name,before,after) in [("Gemini",&old.gemini_api_key,&c.gemini_api_key),("Groq",&old.groq_api_key,&c.groq_api_key),("Cloudflare",&old.cf_api_token,&c.cf_api_token),("OpenRouter",&old.openrouter_key,&c.openrouter_key)]{
                 if !before.is_empty() && after.is_empty() && config::vault::store(name,"").is_err(){note(h,"Не вдалося видалити ключ");return 0}
@@ -167,7 +168,7 @@ fn tab(id:i32)->Option<usize>{
         15|17|31|33|34|53|55=>Some(0),
         16|19|20|60..=64=>Some(1),
         1001|1011..=1013|1099=>Some(2),
-        11|12|13|14|18|22|23|24|32|41|1015|1106|74..=76=>Some(3),
+        11|12|13|14|18|22|23|24|32|36|41|1015|1106|74..=76=>Some(3),
         25..=29|35|70..=72|80..=83|1105=>Some(6),
         1017=>Some(7),
         30|37|77..=79=>Some(8),
@@ -189,6 +190,34 @@ unsafe fn switch(h:HWND,page:usize){
     }
     refresh(h);
 }
+// Compact native sheet: prefer a non-overlapping zone beside the keyboard, then above it.
+fn menu_placement(work:RECT, blocked:Option<RECT>, dpi:f32)->(f32,i32,i32){
+    const GAP:i32=8;
+    let desired=0.80*dpi;
+    let fit=|r:RECT|desired.min((r.right-r.left).max(0) as f32/W as f32).min((r.bottom-r.top).max(0) as f32/H as f32);
+    let area=RECT{left:work.left+GAP,top:work.top+GAP,right:work.right-GAP,bottom:work.bottom-GAP};
+    let whole=fit(area).max(0.30);
+    let position=|r:RECT,scale:f32,x:i32,y:i32|{
+        let w=(W as f32*scale).round() as i32;let h=(H as f32*scale).round() as i32;
+        (scale,x.clamp(r.left,(r.right-w).max(r.left)),y.clamp(r.top,(r.bottom-h).max(r.top)))
+    };
+    if let Some(b)=blocked {
+        let zones=[
+            RECT{right:b.left-GAP,..area},
+            RECT{bottom:b.top-GAP,..area},
+            RECT{left:b.right+GAP,..area},
+            RECT{top:b.bottom+GAP,..area},
+        ];
+        let mut best=None;let mut scale=0.0f32;
+        for (i,r) in zones.into_iter().enumerate(){let f=fit(r);if f>=whole-0.01{return position(r,f,if i==0{r.right-(W as f32*f).round() as i32}else{b.left},b.top-(H as f32*f).round() as i32);}
+            if f>scale{scale=f;best=Some((i,r));}}
+        // Preserve readability on small displays. If the keyboard covers almost everything,
+        // keep the compact sheet inside the monitor, in front of the keyboard.
+        if let Some((i,r))=best{if scale>=0.58*dpi.min(1.0){return position(r,scale,if i==0{r.right-(W as f32*scale).round() as i32}else{b.left},b.top-(H as f32*scale).round() as i32);}}
+        return position(area,whole,b.left-(W as f32*whole).round() as i32,b.top-(H as f32*whole).round() as i32);
+    }
+    position(area,whole,area.left+(area.right-area.left-(W as f32*whole).round() as i32)/2,area.top+(area.bottom-area.top-(H as f32*whole).round() as i32)/2)
+}
 unsafe fn build_window(c:Config)->HWND{
     PAGE.set(0);TASK.set(0);DIRTY.set(false);HOVER.set(0);
     let inst=GetModuleHandleW(ptr::null());
@@ -198,6 +227,9 @@ unsafe fn build_window(c:Config)->HWND{
     wc.hCursor=LoadCursorW(0,IDC_ARROW);
     RegisterClassW(&wc);
     let mut pt=POINT{x:0,y:0};GetCursorPos(&mut pt);
+    let mut anchor:RECT=std::mem::zeroed();
+    let attached=SHARED.get().is_some_and(|sh|GetWindowRect(sh.bar_hwnd.load(Ordering::Acquire),&mut anchor)!=0);
+    if attached{pt=POINT{x:anchor.left+(anchor.right-anchor.left)/2,y:anchor.top};}
     let monitor=MonitorFromPoint(pt,MONITOR_DEFAULTTONEAREST);
     let mut info:MONITORINFO=std::mem::zeroed();
     info.cbSize=std::mem::size_of::<MONITORINFO>() as u32;
@@ -206,12 +238,14 @@ unsafe fn build_window(c:Config)->HWND{
     let h=CreateWindowExW(WS_EX_TOPMOST|WS_EX_APPWINDOW,class.as_ptr(),wide("HVK AI Bar — Налаштування").as_ptr(),
         WS_POPUP|WS_CLIPCHILDREN|WS_SYSMENU,pt.x,pt.y,1,1,0,0,inst,ptr::null());
     if h==0{return 0}
-    let available=((work.right-work.left-20) as f32/W as f32).min((work.bottom-work.top-20) as f32/H as f32);
-    SCALE.set((GetDpiForWindow(h) as f32/96.0).min(available).max(0.65));
-    let mut anchor:RECT=std::mem::zeroed();
-    let attached=SHARED.get().is_some_and(|sh|GetWindowRect(sh.bar_hwnd.load(Ordering::Acquire),&mut anchor)!=0);
-    let x=if attached{(anchor.left-px(W)-8).clamp(work.left,(work.right-px(W)).max(work.left))}else{work.left+(work.right-work.left-px(W))/2};
-    let anchor_y=if attached{(anchor.top-px(H)-8).clamp(work.top,(work.bottom-px(H)).max(work.top))}else{work.top+(work.bottom-work.top-px(H))/2};
+    let blocked=if attached{
+        let mut k:RECT=std::mem::zeroed();
+        if SHARED.get().is_some_and(|sh|GetWindowRect(sh.hvk_hwnd.load(Ordering::Acquire),&mut k)!=0){
+            Some(RECT{left:anchor.left.min(k.left),top:anchor.top.min(k.top),right:anchor.right.max(k.right),bottom:anchor.bottom.max(k.bottom)})
+        }else{Some(anchor)}
+    }else{None};
+    let (scale,x,anchor_y)=menu_placement(work,blocked,(GetDpiForWindow(h).max(96) as f32)/96.0);
+    SCALE.set(scale);
     SetWindowPos(h,HWND_TOPMOST,x,anchor_y,px(W),px(H),SWP_NOACTIVATE);
     let region=CreateRoundRectRgn(0,0,px(W)+1,px(H)+1,px(28),px(28));
     if SetWindowRgn(h,region,0)==0{DeleteObject(region);}
@@ -260,9 +294,10 @@ unsafe fn build_window(c:Config)->HWND{
         (34,4,"Навчатися під час набору",c.learn_enabled),
         (32,0,"Розпізнавати офлайн  ·  whisper.cpp",c.offline),
         (35,5,"Автоматично надіслати Enter після диктування",c.voice_send),
+        (36,0,"AI-корекція голосу",c.voice_polish),
         (37,1,"OpenRouter: лише безкоштовний маршрутизатор",c.openrouter_enabled)
     ]{
-        let (tx,tw,ty,th)=if id==32{(COL2_X,COL_W,492,34)}else{(LEFT,WIDTH,y(row),52)};
+        let (tx,tw,ty,th)=if id==32{(COL2_X,COL_W,492,34)}else if id==36{(COL2_X,COL_W,530,34)}else{(LEFT,WIDTH,y(row),52)};
         let control=add(id,label,tx,ty,tw,th);
         SetWindowLongPtrW(control,GWLP_USERDATA,on as isize);
     }
@@ -273,7 +308,7 @@ unsafe fn build_window(c:Config)->HWND{
         (CHAT,1,"Навчити з діалогу"),(EXPORT,2,"Експортувати пам’ять"),(IMPORT,3,"Імпортувати пам’ять"),
         (1099,4,"Відновити приховані слова"),
         (GEMINI,3,if c.gemini_enabled{"Вимкнути Gemini"}else{"Увімкнути Gemini"}),
-        (41,4,"Перевірити ключі Gemini та Groq"),
+        (41,4,"Перевірити API"),
         (1103,0,if PAUSED.get(){"Вимкнути інкогніто"}else{"Увімкнути інкогніто"}),
         (MENU_STATS,6,"Детальна статистика прогнозів"),(MENU_RESET_MEM,4,"Скинути пам’ять профілю…"),
         (MENU_AUTOSTART,0,if config::is_autostart_enabled(){"Вимкнути автозапуск"}else{"Увімкнути автозапуск"}),
@@ -318,6 +353,7 @@ pub fn open(sh:Arc<AppShared>){
         let h=build_window(c);
         if h!=0{
             if AnimateWindow(h,120,AW_HOR_POSITIVE|AW_SLIDE)==0{ShowWindow(h,SW_SHOW);}
+            SetWindowPos(h,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_SHOWWINDOW);
             SetForegroundWindow(h);
             SetFocus(GetDlgItem(h,200+PAGE.get() as i32));
             let mut m:MSG=std::mem::zeroed();
@@ -339,7 +375,7 @@ fn native_dialog_roundtrip(){
     unsafe{
         let h=build_window(Config::default());
         assert_ne!(h,0);
-        for id in (11..=30).chain(31..=35).chain([37]).chain(40..=42){assert_ne!(GetDlgItem(h,id),0,"field {id}");}
+        for id in (11..=30).chain(31..=37).chain(40..=42){assert_ne!(GetDlgItem(h,id),0,"field {id}");}
         for id in [11,13]{assert_ne!(GetWindowLongW(GetDlgItem(h,id),GWL_STYLE)&32,0);}
         for id in [1001,1002,1004,1005,1006,1011,1012,1013,1014,1015,1017,1099,1102,1103,1104,1105,1106]{
             assert_ne!(GetDlgItem(h,id),0,"command {id}");
@@ -364,5 +400,15 @@ fn native_dialog_roundtrip(){
         SetWindowTextW(GetDlgItem(h,15),wide("4").as_ptr());
         assert!(values(h,c).is_err());
         DestroyWindow(h);
+    }
+}
+
+#[test]
+fn compact_menu_avoids_keyboard(){
+    let work=RECT{left:0,top:0,right:1920,bottom:1040};
+    for b in [RECT{left:500,top:454,right:1700,bottom:1040},RECT{left:20,top:750,right:1500,bottom:1040},RECT{left:1250,top:360,right:1900,bottom:1040}]{
+        let (s,x,y)=menu_placement(work,Some(b),1.0);let w=(W as f32*s).round() as i32;let h=(H as f32*s).round() as i32;
+        assert!(w<=704 && h<=512);assert!(x>=work.left && y>=work.top && x+w<=work.right && y+h<=work.bottom);
+        assert!(x+w<=b.left || x>=b.right || y+h<=b.top || y>=b.bottom);
     }
 }

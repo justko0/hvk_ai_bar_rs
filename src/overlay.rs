@@ -1095,15 +1095,15 @@ fn compute_layout(w: i32, h: i32, num_sugs: usize, scale: f32) -> Layout {
         bottom: h - py,
     };
     let close = RECT {
-        left: w - pad - btn_w,
+        left: lang.right + pad,
         top: py,
-        right: w - pad,
+        right: lang.right + pad + btn_w,
         bottom: h - py,
     };
     let settings = RECT {
-        left: close.left - pad - btn_w,
+        left: w - pad - btn_w,
         top: py,
-        right: close.left - pad,
+        right: w - pad,
         bottom: h - py,
     };
     let learn = RECT {
@@ -1118,7 +1118,7 @@ fn compute_layout(w: i32, h: i32, num_sugs: usize, scale: f32) -> Layout {
         right: learn.left - pad,
         bottom: h - py,
     };
-    let area_l = lang.right + pad;
+    let area_l = close.right + pad;
     let area_r = mic.left - pad;
     let avail = (area_r - area_l).max(0);
     let mut sugs = Vec::with_capacity(num_sugs);
@@ -1386,7 +1386,7 @@ fn trigger_voice_stop(sh: &Arc<AppShared>) {
             (
                 voice::VoiceConfig {
                     offline: c.offline,
-                    model:c.voice_model.clone(), threads:c.voice_threads,
+                    model:c.voice_model.clone(), threads:c.voice_threads,smart_punct:c.smart_punct,polish:c.voice_polish,
                     gemini_api_key: c.gemini_api_key.clone(),
                     gemini_model: c.gemini_model.clone(),
                     groq_api_key: c.groq_api_key.clone(),
@@ -1401,7 +1401,7 @@ fn trigger_voice_stop(sh: &Arc<AppShared>) {
             (
                 voice::VoiceConfig {
                     offline: true,
-                    model:"base".into(),threads:4,
+                    model:"base".into(),threads:4,smart_punct:true,polish:false,
                     gemini_api_key: String::new(),
                     gemini_model: String::new(),
                     groq_api_key: String::new(),
@@ -1809,7 +1809,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             (
                                 voice::VoiceConfig {
                                     offline: c.offline,
-                    model:c.voice_model.clone(), threads:c.voice_threads,
+                    model:c.voice_model.clone(), threads:c.voice_threads,smart_punct:c.smart_punct,polish:c.voice_polish,
                                     gemini_api_key: c.gemini_api_key.clone(),
                                     gemini_model: c.gemini_model.clone(),
                                     groq_api_key: c.groq_api_key.clone(),
@@ -1825,7 +1825,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             (
                                 voice::VoiceConfig {
                                     offline: true,
-                    model:"base".into(),threads:4,
+                    model:"base".into(),threads:4,smart_punct:true,polish:false,
                                     gemini_api_key: String::new(),
                                     gemini_model: String::new(),
                                     groq_api_key: String::new(),
@@ -2088,7 +2088,7 @@ fn menu_commands_and_dpi(){
         for count in [3,5]{
             let l=compute_layout(960,72,count,scale);
             for (i,r) in l.sugs.iter().enumerate(){assert!(hit_test(&l,(r.left+r.right)/2,36)==Hit::Sug(i));}
-            assert!(hit_test(&l,l.settings.left+1,36)==Hit::Settings);
+            assert!(hit_test(&l,l.settings.left+1,36)==Hit::Settings);assert!(hit_test(&l,l.close.left+1,36)==Hit::Close);assert!(l.close.left>=l.lang.right && l.close.right<=l.sugs[0].left);
             assert!(hit_test(&l,l.mic.left+1,36)==Hit::Mic);
         }
     }
