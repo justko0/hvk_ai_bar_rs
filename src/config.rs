@@ -30,7 +30,6 @@ pub struct Config {
     pub voice_model:String,
     pub voice_threads:u32,
     pub voice_send:bool,
-    pub keep_audio:bool,
     pub profile: String,
     pub groq_api_key: String,
     pub groq_model: String,
@@ -53,7 +52,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             offline:false,exclude:String::new(),threshold:65,opacity:255,accent:0x99ffcc,corrections:true,min_prefix:2,mic:0,
-            mic_gain:100,noise_gate:0,voice_seconds:300,voice_model:"base".into(),voice_threads:4,voice_send:false,keep_audio:true,
+            mic_gain:100,noise_gate:0,voice_seconds:300,voice_model:"base".into(),voice_threads:4,voice_send:false,
             profile: "personal".into(),
             groq_api_key: String::new(),
             groq_model: "whisper-large-v3-turbo".into(),
@@ -157,7 +156,6 @@ pub fn load_config() -> Config {
             "voice_model" if ["tiny","base","small","medium"].contains(&val) => cfg.voice_model=val.into(),
             "voice_threads" => cfg.voice_threads=val.parse::<u32>().unwrap_or(4).clamp(1,32),
             "voice_send" => cfg.voice_send=val=="1",
-            "keep_audio" => cfg.keep_audio=val!="0",
             "corrections" => cfg.corrections=val!="0",
             "min_prefix" => cfg.min_prefix=val.parse::<usize>().unwrap_or(2).clamp(1,4),
             "profile" if val=="work" => cfg.profile=val.into(),
@@ -197,7 +195,7 @@ pub fn save_config(cfg: &Config) -> std::io::Result<()> {
     }
     let content = format!(
         "[SETTINGS]\n\
-offline = {}\nexclude = {}\nthreshold = {}\nopacity = {}\naccent = {:06x}\nmic = {}\nmic_gain = {}\nnoise_gate = {}\nvoice_seconds = {}\nvoice_model = {}\nvoice_threads = {}\nvoice_send = {}\nkeep_audio = {}\ncorrections = {}\nmin_prefix = {}\nprofile = {}\ngroq_model = {}\ncf_account_id = {}\n\
+offline = {}\nexclude = {}\nthreshold = {}\nopacity = {}\naccent = {:06x}\nmic = {}\nmic_gain = {}\nnoise_gate = {}\nvoice_seconds = {}\nvoice_model = {}\nvoice_threads = {}\nvoice_send = {}\ncorrections = {}\nmin_prefix = {}\nprofile = {}\ngroq_model = {}\ncf_account_id = {}\n\
 gemini_enabled = {}\nopenrouter_enabled = {}\n\
 gemini_model = {}\n\
 ua_dict_path = {}\n\
@@ -206,7 +204,7 @@ bar_height = {}\n\
 num_suggestions = {}\n\
 learn_enabled = {}\n\
 smart_punct = {}\n",
-        cfg.offline as u8,cfg.exclude,cfg.threshold,cfg.opacity,cfg.accent,cfg.mic,cfg.mic_gain,cfg.noise_gate,cfg.voice_seconds,cfg.voice_model,cfg.voice_threads,cfg.voice_send as u8,cfg.keep_audio as u8,cfg.corrections as u8,cfg.min_prefix,cfg.profile,cfg.groq_model,cfg.cf_account_id,
+        cfg.offline as u8,cfg.exclude,cfg.threshold,cfg.opacity,cfg.accent,cfg.mic,cfg.mic_gain,cfg.noise_gate,cfg.voice_seconds,cfg.voice_model,cfg.voice_threads,cfg.voice_send as u8,cfg.corrections as u8,cfg.min_prefix,cfg.profile,cfg.groq_model,cfg.cf_account_id,
         u8::from(cfg.gemini_enabled),u8::from(cfg.openrouter_enabled),
         cfg.gemini_model,
         cfg.ua_dict_path,

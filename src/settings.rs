@@ -29,7 +29,7 @@ unsafe fn values(h:HWND,mut c:Config)->Result<Config,&'static str>{
     c.mic_gain=num(25,25,300)? as u32;c.noise_gate=num(26,0,100)? as u32;
     c.voice_seconds=num(27,60,600)? as u32;if ![60,300,600].contains(&c.voice_seconds){return Err("Тривалість: 60, 300 або 600 секунд")}
     c.voice_model=field(h,28).to_lowercase();if !["tiny","base","small","medium"].contains(&c.voice_model.as_str()){return Err("Модель: tiny, base, small або medium")}
-    c.voice_threads=num(29,1,32)? as u32;c.voice_send=checked(h,35);c.keep_audio=checked(h,36);
+    c.voice_threads=num(29,1,32)? as u32;c.voice_send=checked(h,35);
     c.openrouter_key=field(h,30);c.openrouter_enabled=checked(h,37)&&!c.openrouter_key.is_empty();
     c.corrections=checked(h,31);c.offline=checked(h,32);
     c.smart_punct=checked(h,33);c.learn_enabled=checked(h,34);
@@ -88,7 +88,7 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
     if msg==WM_COMMAND && w>>16==0 {
         let id=w&65535;
         if (200..209).contains(&id){switch(h,id-200);return 0}
-        if (31..=37).contains(&id){
+        if matches!(id,31..=35|37){
             let b=GetDlgItem(h,id as i32);
             SetWindowLongPtrW(b,GWLP_USERDATA,(!checked(h,id as i32))as isize);
             DIRTY.set(true);refresh(h);return 0
@@ -103,7 +103,7 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
             match id{
                 70|71=>{let gain=field(h,25).parse::<i32>().unwrap_or(100);SetWindowTextW(GetDlgItem(h,25),wide(&(gain+if id==70{-25}else{25}).clamp(25,300).to_string()).as_ptr());},
                 72=>note(h,&crate::voice::mic_devices()),
-                73=>{let p=crate::voice::recordings_dir();let _=std::fs::create_dir_all(&p);let _=std::process::Command::new("explorer.exe").arg(p).spawn();},
+
                 74=>{let _=std::process::Command::new("explorer.exe").arg("https://aistudio.google.com/apikey").spawn();},
                 75=>{let _=std::process::Command::new("explorer.exe").arg("https://console.groq.com/keys").spawn();},
                 76=>{let _=std::process::Command::new("explorer.exe").arg("https://developers.cloudflare.com/workers-ai/get-started/rest-api/").spawn();},
@@ -168,7 +168,7 @@ fn tab(id:i32)->Option<usize>{
         16|19|20|60..=64=>Some(1),
         1001|1011..=1013|1099=>Some(2),
         11|12|13|14|18|22|23|24|32|41|1015|1106|74..=76=>Some(3),
-        25..=29|35|36|70..=73|80..=83|1105=>Some(6),
+        25..=29|35|70..=72|80..=83|1105=>Some(6),
         1017=>Some(7),
         30|37|77..=79=>Some(8),
         21|1103|1004=>Some(4),
@@ -260,7 +260,6 @@ unsafe fn build_window(c:Config)->HWND{
         (34,4,"Навчатися під час набору",c.learn_enabled),
         (32,0,"Розпізнавати офлайн  ·  whisper.cpp",c.offline),
         (35,5,"Автоматично надіслати Enter після диктування",c.voice_send),
-        (36,6,"Зберігати успішні WAV у папці recordings",c.keep_audio),
         (37,1,"OpenRouter: лише безкоштовний маршрутизатор",c.openrouter_enabled)
     ]{
         let (tx,tw,ty,th)=if id==32{(COL2_X,COL_W,492,34)}else{(LEFT,WIDTH,y(row),52)};
@@ -292,7 +291,7 @@ unsafe fn build_window(c:Config)->HWND{
     add(1104,"Збірки на GitHub",LEFT+260,y(4),WIDTH-260,51);
     add(1105,"Встановити й увімкнути",LEFT,542,260,30);
     add(70,"−",LEFT+WIDTH-206,y(0)+10,40,32);add(71,"+",LEFT+WIDTH-160,y(0)+10,40,32);
-    add(72,"Мікрофони",LEFT+268,542,165,30);add(73,"Записи WAV",LEFT+440,542,184,30);
+    add(72,"Мікрофони",LEFT+268,542,356,30);
     for (i,tier) in ["tiny","base","small","medium"].iter().enumerate(){add(80+i as i32,tier,LEFT+16+94*i as i32,y(3)+10,88,32);}
     add(74,"Отримати ключ",COL1_X+145,282,145,19);add(75,"Отримати ключ",COL1_X+145,340,145,19);add(76,"Інструкція Token",COL2_X+145,398,145,19);
     add(77,"Створити ключ OpenRouter",LEFT,y(2),WIDTH,52);add(78,"Безкоштовні моделі",LEFT,y(3),WIDTH,52);add(79,"Перевірити ключ",LEFT,y(4),WIDTH,52);
@@ -340,7 +339,7 @@ fn native_dialog_roundtrip(){
     unsafe{
         let h=build_window(Config::default());
         assert_ne!(h,0);
-        for id in (11..=30).chain(31..=37).chain(40..=42){assert_ne!(GetDlgItem(h,id),0,"field {id}");}
+        for id in (11..=30).chain(31..=35).chain([37]).chain(40..=42){assert_ne!(GetDlgItem(h,id),0,"field {id}");}
         for id in [11,13]{assert_ne!(GetWindowLongW(GetDlgItem(h,id),GWL_STYLE)&32,0);}
         for id in [1001,1002,1004,1005,1006,1011,1012,1013,1014,1015,1017,1099,1102,1103,1104,1105,1106]{
             assert_ne!(GetDlgItem(h,id),0,"command {id}");

@@ -1386,7 +1386,7 @@ fn trigger_voice_stop(sh: &Arc<AppShared>) {
             (
                 voice::VoiceConfig {
                     offline: c.offline,
-                    model:c.voice_model.clone(), threads:c.voice_threads, keep_audio:c.keep_audio,
+                    model:c.voice_model.clone(), threads:c.voice_threads,
                     gemini_api_key: c.gemini_api_key.clone(),
                     gemini_model: c.gemini_model.clone(),
                     groq_api_key: c.groq_api_key.clone(),
@@ -1401,7 +1401,7 @@ fn trigger_voice_stop(sh: &Arc<AppShared>) {
             (
                 voice::VoiceConfig {
                     offline: true,
-                    model:"base".into(),threads:4,keep_audio:true,
+                    model:"base".into(),threads:4,
                     gemini_api_key: String::new(),
                     gemini_model: String::new(),
                     groq_api_key: String::new(),
@@ -1809,7 +1809,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             (
                                 voice::VoiceConfig {
                                     offline: c.offline,
-                    model:c.voice_model.clone(), threads:c.voice_threads, keep_audio:c.keep_audio,
+                    model:c.voice_model.clone(), threads:c.voice_threads,
                                     gemini_api_key: c.gemini_api_key.clone(),
                                     gemini_model: c.gemini_model.clone(),
                                     groq_api_key: c.groq_api_key.clone(),
@@ -1825,7 +1825,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             (
                                 voice::VoiceConfig {
                                     offline: true,
-                    model:"base".into(),threads:4,keep_audio:true,
+                    model:"base".into(),threads:4,
                                     gemini_api_key: String::new(),
                                     gemini_model: String::new(),
                                     groq_api_key: String::new(),

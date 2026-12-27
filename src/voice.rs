@@ -237,7 +237,6 @@ pub struct VoiceConfig {
     pub offline: bool,
     pub model: String,
     pub threads: u32,
-    pub keep_audio: bool,
     pub gemini_api_key: String,
     pub gemini_model: String,
     pub groq_api_key: String,
@@ -246,7 +245,10 @@ pub struct VoiceConfig {
     pub cf_api_token: String,
 }
 
-pub fn recordings_dir() -> PathBuf { base_dir().join("recordings") }
+fn recordings_dir() -> PathBuf { std::env::temp_dir().join("HVK_AI_Bar-voice") }
+// The audio is kept only until the completion callback returns, including on errors.
+struct TempAudio(Option<PathBuf>);
+impl Drop for TempAudio { fn drop(&mut self) { if let Some(p)=self.0.take(){ let _=fs::remove_file(p); } } }
 pub fn mic_devices() -> String { capture::devices() }
 enum VoiceCmd {
     Start(PathBuf,u32,u32,u32,u32,Sender<Result<(),String>>),
@@ -268,8 +270,8 @@ impl VoiceRecorder {
                     if let Some(c)=active.take(){let _=c.finish();}
                     n.store(0,Ordering::Release); l.store(0,Ordering::Release);
                     match capture::Capture::start(&path,mic,gain,gate,seconds,n.clone(),l.clone()) {
-                        Ok(c)=>{active=Some(c); if reply.send(Ok(())).is_err(){if let Some(c)=active.take(){let _=c.finish();}}},
-                        Err(e)=>{let _=reply.send(Err(e));}
+                        Ok(c)=>{active=Some(c); if reply.send(Ok(())).is_err(){if let Some(c)=active.take(){let _=c.finish();}let _=fs::remove_file(&path);}},
+                        Err(e)=>{let _=fs::remove_file(&path);let _=reply.send(Err(e));}
                     }
                 },
                 VoiceCmd::Stop(reply)=>{let res=active.take().ok_or_else(||"Запис не активний".to_string()).and_then(|c|c.finish());let _=reply.send(res);},
@@ -284,7 +286,7 @@ impl VoiceRecorder {
     pub fn seconds(&self)->u32{self.samples.load(Ordering::Acquire)/16000}
     pub fn level(&self)->u32{self.level.load(Ordering::Relaxed)}
     pub fn at_limit(&self)->bool{self.seconds()>=self.max.load(Ordering::Acquire)}
-    pub fn finish_on_exit(&self){if self.recording.swap(false,Ordering::AcqRel){let (tx,rx)=mpsc::channel();let _=self.tx.send(VoiceCmd::Stop(tx));let _=rx.recv_timeout(Duration::from_secs(5));}}
+    pub fn finish_on_exit(&self){if self.recording.swap(false,Ordering::AcqRel){let (tx,rx)=mpsc::channel();let _=self.tx.send(VoiceCmd::Stop(tx));let _=rx.recv_timeout(Duration::from_secs(5));let _=self.path.lock().unwrap_or_else(|e|e.into_inner()).take().map(fs::remove_file);}}
     pub fn cancel(&self){if self.recording.swap(false,Ordering::AcqRel){if let Some(p)=self.path.lock().unwrap_or_else(|e|e.into_inner()).take(){let _=self.tx.send(VoiceCmd::Cancel(p));}}}
     pub fn start(&self,mic:u32,gain:u32,gate:u32,seconds:u32)->Result<(),String>{
         if self.is_recording(){return Ok(())} if self.is_busy(){return Err("Розпізнавання ще триває".into())}
@@ -300,22 +302,21 @@ impl VoiceRecorder {
         if !self.recording.swap(false,Ordering::AcqRel){return;} self.busy.store(true,Ordering::Release);
         let path=self.path.lock().unwrap_or_else(|e|e.into_inner()).take();let tx=self.tx.clone();let busy=self.busy.clone();
         thread::spawn(move||{
+            let temp=TempAudio(path);
             let result=(||{
-                let p=path.as_ref().ok_or("Немає шляху запису")?;let (rtx,rrx)=mpsc::channel();
+                let p=temp.0.as_ref().ok_or("Немає шляху запису")?;let (rtx,rrx)=mpsc::channel();
                 tx.send(VoiceCmd::Stop(rtx)).map_err(|_|"Аудіопотік недоступний")?;
                 rrx.recv_timeout(Duration::from_secs(60)).map_err(|_|"Таймаут збереження запису")??;
-                if !valid(){return Err("Фокус змінився. Аудіо збережено".into());}
+                if !valid(){return Err("Фокус змінився. Запис скасовано".into());}
                 let started=std::time::Instant::now();
                 let result=transcribe_long(p,&cfg,lang,&valid);
                 record_usage(p,started.elapsed().as_secs(),result.is_ok());result
             })();
-            let result=result.map_err(|e:String|format!("{e}. Запис: папка recordings"));
-            if result.is_ok() && !cfg.keep_audio {if let Some(p)=path{let _=fs::remove_file(p);}}
-            on_done(result);busy.store(false,Ordering::Release);
+            on_done(result);drop(temp);busy.store(false,Ordering::Release);
         });
     }
 }
-impl Drop for VoiceRecorder {fn drop(&mut self){let _=self.tx.send(VoiceCmd::Shutdown);}}
+impl Drop for VoiceRecorder {fn drop(&mut self){self.finish_on_exit();let _=self.tx.send(VoiceCmd::Shutdown);}}
 
 fn transcribe_long(path:&Path,cfg:&VoiceConfig,lang:Lang,valid:&impl Fn()->bool)->Result<String,String>{
     let mut wav=hound::WavReader::open(path).map_err(|e|e.to_string())?;
@@ -325,7 +326,7 @@ fn transcribe_long(path:&Path,cfg:&VoiceConfig,lang:Lang,valid:&impl Fn()->bool)
     let mut remaining=wav.duration();let mut results=Vec::new();let mut index=0;
     while remaining>0 {
         if !valid(){return Err("Фокус змінився".into())}
-        let count=remaining.min(CHUNK);let part=path.with_extension(format!("part-{index}.wav"));
+        let count=remaining.min(CHUNK);let part=path.with_extension(format!("part-{index}.wav"));let _temp=TempAudio(Some(part.clone()));
         let write=(||{let mut writer=hound::WavWriter::create(&part,spec).map_err(|e|e.to_string())?;
             for sample in wav.samples::<i16>().take(count as usize){writer.write_sample(sample.map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;}
             writer.finalize().map_err(|e|e.to_string())})();
@@ -687,7 +688,7 @@ fn cancelled_audio_never_posts() {
     let p = std::env::temp_dir().join(format!("hvk-cancel-{}.wav", std::process::id()));
     fs::write(&p, [0u8; 2048]).unwrap();
     let cfg = VoiceConfig {
-        offline: false, model:"base".into(),threads:4,keep_audio:true,
+        offline: false, model:"base".into(),threads:4,
         gemini_api_key: "dummy".into(),
         gemini_model: "gemini-3.5-flash-lite".into(),
         groq_api_key: String::new(),
@@ -711,3 +712,6 @@ fn long_wav_roundtrip(){
         assert_eq!(fs::metadata(&p).unwrap().len(),44+seconds as u64*32000);fs::remove_file(p).unwrap();
     }
 }
+
+#[test]
+fn temporary_audio_removed_after_processing(){let p=std::env::temp_dir().join(format!("hvk-temp-test-{}.wav",std::process::id()));fs::write(&p,b"audio").unwrap();{let _a=TempAudio(Some(p.clone()));assert!(p.exists());}assert!(!p.exists());}
