@@ -20,23 +20,6 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      # One-time bootstrap: produce the actual lockfile and formatted sources
-      # until they are committed. Afterward all checks use the committed files.
-      - name: Bootstrap lockfile and formatting
-        if: hashFiles('Cargo.lock') == ''
-        run: |
-          cargo generate-lockfile
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          cargo fmt --all
-      - name: Save bootstrap source and lockfile
-        if: hashFiles('Cargo.lock') != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: rust-source-and-lock
-          path: |
-            src
-            Cargo.lock
-          if-no-files-found: error
       - name: Check formatting
         run: cargo fmt --all --check
       - name: Clippy
