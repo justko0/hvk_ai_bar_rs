@@ -31,7 +31,7 @@ unsafe fn values(h:HWND,mut c:Config)->Result<Config,&'static str>{
     c.voice_model=field(h,28).to_lowercase();if !["tiny","base","small","medium"].contains(&c.voice_model.as_str()){return Err("Модель: tiny, base, small або medium")}
     c.voice_threads=num(29,1,32)? as u32;c.voice_send=checked(h,35);c.voice_polish=checked(h,36);
     c.openrouter_key=field(h,30);c.openrouter_enabled=checked(h,37)&&!c.openrouter_key.is_empty();
-    c.corrections=checked(h,31);c.offline=checked(h,32);
+    c.corrections=checked(h,31);c.offline=checked(h,32);c.cloud_first=checked(h,86)&&!c.offline;c.local_ai=checked(h,38);
     c.smart_punct=checked(h,33);c.learn_enabled=checked(h,34);
     if c.gemini_api_key.is_empty(){c.gemini_enabled=false;}
     Ok(c)
@@ -54,9 +54,12 @@ fn test(name:&str,key:&str,model:&str)->String{
 }
 
 const WM_OFFLINE_INSTALLED:u32=WM_APP+51;
+const WM_TEXT_INSTALLED:u32=WM_APP+52;
+unsafe fn set_mode(h:HWND,id:i32){for n in [84,85,86]{SetWindowLongPtrW(GetDlgItem(h,n),GWLP_USERDATA,(n==id) as isize);}SetWindowLongPtrW(GetDlgItem(h,32),GWLP_USERDATA,(id==85) as isize);refresh(h);}
 unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
     match msg{
-        WM_OFFLINE_INSTALLED=>{let tier=["tiny","base","small","medium"].get(w).copied().unwrap_or("base");SetWindowTextW(GetDlgItem(h,28),wide(tier).as_ptr());SetWindowLongPtrW(GetDlgItem(h,32),GWLP_USERDATA,1);refresh(h);return 0;}
+        WM_OFFLINE_INSTALLED=>{let tier=["tiny","base","small","medium"].get(w).copied().unwrap_or("base");SetWindowTextW(GetDlgItem(h,28),wide(tier).as_ptr());set_mode(h,85);return 0;}
+        WM_TEXT_INSTALLED=>{SetWindowLongPtrW(GetDlgItem(h,38),GWLP_USERDATA,1);SetWindowTextW(GetDlgItem(h,87),wide("Локальна модель готова ✓").as_ptr());refresh(h);return 0;}
         WM_PAINT=>{paint(h);return 0}
         WM_ERASEBKGND=>return 1,
         WM_DRAWITEM=>{if l!=0{draw(h,l);}return 1}
@@ -88,9 +91,21 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
     if msg==WM_COMMAND && w>>16==0 {
         let id=w&65535;
         if (200..209).contains(&id){switch(h,id-200);return 0}
-        if (31..=37).contains(&id){
+        if (84..=86).contains(&id){set_mode(h,id as i32);DIRTY.set(true);return 0;}
+        if id==88{note(h,&crate::router::summary());return 0;}
+        if id==87{
+            let Some(sh)=SHARED.get() else{return 0};
+            if sh.dl_busy.swap(true,Ordering::AcqRel){crate::local_ai::cancel();return 0;}
+            if MessageBoxW(h,wide("Завантажити офіційний llama.cpp та Qwen 0.5B (~500 МБ)? Модель працює локально; якість української потребує перевірки.").as_ptr(),wide("Локальний AI").as_ptr(),MB_YESNO|MB_DEFBUTTON2)!=IDYES{sh.dl_busy.store(false,Ordering::Release);return 0;}
+            let bg=sh.clone();SetWindowTextW(GetDlgItem(h,87),wide("Завантаження… · скасувати").as_ptr());refresh(h);thread::spawn(move||{
+                let result=crate::local_ai::install(|msg|set_status(&bg,Some(msg.into()),60)).and_then(|_|{let mut cfg=bg.cfg.lock().unwrap_or_else(|e|e.into_inner()).clone();cfg.local_ai=true;config::save_config(&cfg).map_err(|e|e.to_string())?;let _=bg.tx.send(InputEvent::Apply(cfg));Ok(())});
+                bg.dl_busy.store(false,Ordering::Release);match result{Ok(())=>{if IsWindow(h)!=0{PostMessageW(h,WM_TEXT_INSTALLED,0,0);}note(0,"Локальний AI встановлено й увімкнено.");},Err(e)=>{if IsWindow(h)!=0{SetWindowTextW(GetDlgItem(h,87),wide("Встановити локальний AI").as_ptr());}note(0,&e);}}
+            });return 0;
+        }
+        if (31..=38).contains(&id){
             let b=GetDlgItem(h,id as i32);
             SetWindowLongPtrW(b,GWLP_USERDATA,(!checked(h,id as i32))as isize);
+            if id==32{set_mode(h,if checked(h,32){85}else{84});}
             DIRTY.set(true);refresh(h);return 0
         }
         if matches!(id,53|55|60..=64){
@@ -144,7 +159,7 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
             if c.openrouter_enabled && (!old.openrouter_enabled||old.openrouter_key!=c.openrouter_key) && MessageBoxW(h,wide("OpenRouter отримуватиме до 8 останніх слів за низької впевненості локального прогнозу. Дозволити?").as_ptr(),wide("OpenRouter").as_ptr(),MB_YESNO|MB_DEFBUTTON2)!=IDYES{return 0}
             if !c.offline && (old.offline||c.groq_api_key!=old.groq_api_key||c.gemini_api_key!=old.gemini_api_key||c.cf_api_token!=old.cf_api_token) && (!c.groq_api_key.is_empty()||!c.gemini_api_key.is_empty()||!c.cf_api_token.is_empty()) &&
                 MessageBoxW(h,wide("За натисканням мікрофона аудіо може надсилатися налаштованим Gemini, Groq або Cloudflare. Дозволити?").as_ptr(),wide("Голос").as_ptr(),MB_YESNO|MB_DEFBUTTON2)!=IDYES{return 0}
-            if c.voice_polish && !old.voice_polish && MessageBoxW(h,wide("У хмарному режимі Gemini може отримати розпізнаний текст для виправлення помилок. Офлайн-режим не надсилає текст. Дозволити?").as_ptr(),wide("AI-корекція диктування").as_ptr(),MB_YESNO|MB_DEFBUTTON2)!=IDYES{return 0}
+            if c.voice_polish && (!old.voice_polish||(!c.offline&&old.offline)||c.openrouter_enabled!=old.openrouter_enabled||c.openrouter_key!=old.openrouter_key||c.gemini_api_key!=old.gemini_api_key) && MessageBoxW(h,wide("Gemini та дозволений OpenRouter можуть отримати розпізнаний текст для виправлення. В офлайні текст не надсилається. Дозволити?").as_ptr(),wide("AI-корекція диктування").as_ptr(),MB_YESNO|MB_DEFBUTTON2)!=IDYES{return 0}
             if config::save_config(&c).is_err(){note(h,"Не вдалося записати конфігурацію або ключі");return 0}
             for (name,before,after) in [("Gemini",&old.gemini_api_key,&c.gemini_api_key),("Groq",&old.groq_api_key,&c.groq_api_key),("Cloudflare",&old.cf_api_token,&c.cf_api_token),("OpenRouter",&old.openrouter_key,&c.openrouter_key)]{
                 if !before.is_empty() && after.is_empty() && config::vault::store(name,"").is_err(){note(h,"Не вдалося видалити ключ");return 0}
@@ -171,7 +186,7 @@ fn tab(id:i32)->Option<usize>{
         11|12|13|14|18|22|23|24|32|36|41|1015|1106|74..=76=>Some(3),
         25..=29|35|70..=72|80..=83|1105=>Some(6),
         1017=>Some(7),
-        30|37|77..=79=>Some(8),
+        30|37|38|77..=79|84..=88=>Some(8),
         21|1103|1004=>Some(4),
         1002|1005|1006|1014|1102|1104=>Some(5),
         _=>None
@@ -295,7 +310,8 @@ unsafe fn build_window(c:Config)->HWND{
         (32,0,"Розпізнавати офлайн  ·  whisper.cpp",c.offline),
         (35,5,"Автоматично надіслати Enter після диктування",c.voice_send),
         (36,0,"AI-корекція голосу",c.voice_polish),
-        (37,1,"OpenRouter: лише безкоштовний маршрутизатор",c.openrouter_enabled)
+        (37,1,"OpenRouter: лише безкоштовний маршрутизатор",c.openrouter_enabled),
+        (38,4,"Локальна мовна модель · Qwen 0.5B",c.local_ai)
     ]{
         let (tx,tw,ty,th)=if id==32{(COL2_X,COL_W,492,34)}else if id==36{(COL2_X,COL_W,530,34)}else{(LEFT,WIDTH,y(row),52)};
         let control=add(id,label,tx,ty,tw,th);
@@ -329,7 +345,10 @@ unsafe fn build_window(c:Config)->HWND{
     add(72,"Мікрофони",LEFT+268,542,356,30);
     for (i,tier) in ["tiny","base","small","medium"].iter().enumerate(){add(80+i as i32,tier,LEFT+16+94*i as i32,y(3)+10,88,32);}
     add(74,"Отримати ключ",COL1_X+145,282,145,19);add(75,"Отримати ключ",COL1_X+145,340,145,19);add(76,"Інструкція Token",COL2_X+145,398,145,19);
-    add(77,"Створити ключ OpenRouter",LEFT,y(2),WIDTH,52);add(78,"Безкоштовні моделі",LEFT,y(3),WIDTH,52);add(79,"Перевірити ключ",LEFT,y(4),WIDTH,52);
+    add(77,"Створити ключ",LEFT,y(2),206,52);add(78,"Безкоштовні моделі",LEFT+212,y(2),206,52);add(79,"Перевірити ключ",LEFT+424,y(2),WIDTH-424,52);
+    for (id,label,x) in [(84,"Автоматичний",LEFT),(85,"Офлайн",LEFT+212),(86,"Хмарний",LEFT+424)]{let b=add(id,label,x,y(3),206,52);SetWindowLongPtrW(b,GWLP_USERDATA,(if c.offline {id==85}else if c.cloud_first{id==86}else{id==84}) as isize);}
+    add(87,if crate::local_ai::ready(){"Локальна модель готова ✓"}else{"Встановити локальний AI · ~500 МБ"},LEFT,y(5),WIDTH,52);
+    add(88,"Квоти, помилки та швидкість AI",LEFT,y(6),WIDTH,52);
     add(1106,"Статистика квот",LEFT+416,222,192,28);
     add(42,"Скасувати",W-278,590,118,38);add(40,"Зберегти",W-150,590,124,38);
     switch(h,if PAUSED.get(){4}else{0});

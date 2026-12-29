@@ -10,12 +10,12 @@ pub const NAV:[(&str,&str,&str);9]=[
     ("\u{e765}","Підказки","Вибери, як клавіатура доповнює твої слова."),
     ("\u{e790}","Вигляд","Зміни вигляд панелі та переглянь результат."),
     ("\u{e82d}","Словники","Керуй словниками й пам’яттю поточного профілю."),
-    ("\u{e720}","Голос і API","Локальні ліміти: Gemini → Groq → Cloudflare → Офлайн."),
+    ("\u{e720}","Голос і API","Голос: локальна модель та резервні API."),
     ("\u{e72e}","Приватність","Визнач, у яких програмах підказки мають бути вимкнені."),
     ("\u{e713}","Система","Запуск, файли програми та діагностика."),
     ("\u{e720}","Мікрофон","Чутливість, тривалість, запис та локальна модель."),
     ("\u{e9d2}","Статистика","Результати локальної моделі й голосового введення."),
-    ("\u{e774}","Додатковий AI","OpenRouter: безкоштовний альтернативний API."),
+    ("\u{e774}","AI Engine","Автоматичний, офлайн або хмарний режим."),
 ];
 pub const COLORS:[u32;5]=[0x99ffcc,0x4fc3f7,0xc792ea,0xffbb82,0xff8fa3];
 pub const BASE:u32=0x161618;
@@ -140,7 +140,7 @@ unsafe fn body(h:HWND,d:HDC){
     if page==3{
         // Card 1: Quota & Chain Dashboard
         rounded(d,rect(LEFT,88,WIDTH,174),CARD_BG,CARD_EDGE,12);
-        label(d,rect(LEFT+16,98,WIDTH-32,20),"Ланцюжок: 1. Gemini → 2. Groq → 3. Cloudflare → 4. Офлайн",TEXT_COLOR,13,1,false);
+        label(d,rect(LEFT+16,98,WIDTH-32,20),"Локальні обмеження API · режим у AI Engine",TEXT_COLOR,13,1,false);
         let stats=voice::load_stats();
         draw_quota_bar(d,LEFT+16,124,WIDTH-32,"1. Gemini",stats.gemini_used,voice::GEMINI_DAILY_LIMIT,"зап./день",bgr(0x4fc3f7));
         draw_quota_bar(d,LEFT+16,156,WIDTH-32,"2. Groq",stats.groq_used,voice::GROQ_DAILY_LIMIT,"зап./день",bgr(0xc792ea));
@@ -215,7 +215,7 @@ unsafe fn body(h:HWND,d:HDC){
             4=>"Назви програм розділяй крапкою з комою, наприклад mail.exe;chat.exe.",
             _=>"Конфігурацію та словники можна перечитати без перезапуску.",
         };
-        if page!=6{label(d,rect(LEFT,470,WIDTH,26),hint,SUB,13,0,false);}
+        if page!=6 && page!=8{label(d,rect(LEFT,470,WIDTH,26),hint,SUB,13,0,false);}
     }
 
     // Bottom footer bar
@@ -266,7 +266,9 @@ pub unsafe fn draw(h:HWND,l:LPARAM){
         if active{rounded(d,rect(2,10,3,22),a,a,2);}
         label(d,rect(10,0,26,height),if nav{NAV[(id-200) as usize].0}else{"\u{e77b}"},if active{a}else{SUB},16,2,true);
         label(d,rect(44,0,w-50,height),&text,c,14,if active{1}else{0},false);
-    }else if (31..=37).contains(&id){
+    }else if (84..=86).contains(&id){
+        let active=checked(h,id);rounded(d,rect(0,0,w,height),if active{a}else{CARD_BG},if active{a}else{EDGE},10);label(d,rect(0,0,w,height),&text,if active{DARK}else{TEXT_COLOR},14,1,true);
+    }else if (31..=38).contains(&id){
         let toggle_bg=if id==32{CARD_BG}else{bg};
         let toggle_edge=if id==32{CARD_BG}else{edge};
         rounded(d,r,toggle_bg,toggle_edge,9);

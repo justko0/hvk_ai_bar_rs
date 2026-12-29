@@ -17,6 +17,8 @@ const APP_REG_NAME: &str = "HVK_AI_Bar";
 #[derive(Clone, Debug)]
 pub struct Config {
     pub offline:bool,
+    pub cloud_first:bool,
+    pub local_ai:bool,
     pub exclude:String,
     pub threshold:usize,
     pub opacity:u8,
@@ -52,7 +54,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            offline:false,exclude:String::new(),threshold:65,opacity:255,accent:0x99ffcc,corrections:true,min_prefix:2,mic:0,
+            offline:false,cloud_first:false,local_ai:false,exclude:String::new(),threshold:65,opacity:255,accent:0x99ffcc,corrections:true,min_prefix:2,mic:0,
             mic_gain:100,noise_gate:0,voice_seconds:300,voice_model:"base".into(),voice_threads:4,voice_send:false,voice_polish:false,
             profile: "personal".into(),
             groq_api_key: String::new(),
@@ -146,6 +148,8 @@ pub fn load_config() -> Config {
         let val = v.trim();
         match key.as_str() {
             "offline" => cfg.offline=val=="1",
+            "cloud_first" => cfg.cloud_first=val=="1",
+            "local_ai" => cfg.local_ai=val=="1",
             "exclude" => cfg.exclude=val.to_lowercase(),
             "threshold" => cfg.threshold=val.parse::<usize>().unwrap_or(65).min(100),
             "opacity" => cfg.opacity=val.parse::<u8>().unwrap_or(255).max(100),
@@ -197,7 +201,7 @@ pub fn save_config(cfg: &Config) -> std::io::Result<()> {
     }
     let content = format!(
         "[SETTINGS]\n\
-offline = {}\nexclude = {}\nthreshold = {}\nopacity = {}\naccent = {:06x}\nmic = {}\nmic_gain = {}\nnoise_gate = {}\nvoice_seconds = {}\nvoice_model = {}\nvoice_threads = {}\nvoice_send = {}\nvoice_polish = {}\ncorrections = {}\nmin_prefix = {}\nprofile = {}\ngroq_model = {}\ncf_account_id = {}\n\
+offline = {}\ncloud_first = {}\nlocal_ai = {}\nexclude = {}\nthreshold = {}\nopacity = {}\naccent = {:06x}\nmic = {}\nmic_gain = {}\nnoise_gate = {}\nvoice_seconds = {}\nvoice_model = {}\nvoice_threads = {}\nvoice_send = {}\nvoice_polish = {}\ncorrections = {}\nmin_prefix = {}\nprofile = {}\ngroq_model = {}\ncf_account_id = {}\n\
 gemini_enabled = {}\nopenrouter_enabled = {}\n\
 gemini_model = {}\n\
 ua_dict_path = {}\n\
@@ -206,7 +210,7 @@ bar_height = {}\n\
 num_suggestions = {}\n\
 learn_enabled = {}\n\
 smart_punct = {}\n",
-        cfg.offline as u8,cfg.exclude,cfg.threshold,cfg.opacity,cfg.accent,cfg.mic,cfg.mic_gain,cfg.noise_gate,cfg.voice_seconds,cfg.voice_model,cfg.voice_threads,cfg.voice_send as u8,cfg.voice_polish as u8,cfg.corrections as u8,cfg.min_prefix,cfg.profile,cfg.groq_model,cfg.cf_account_id,
+        cfg.offline as u8,cfg.cloud_first as u8,cfg.local_ai as u8,cfg.exclude,cfg.threshold,cfg.opacity,cfg.accent,cfg.mic,cfg.mic_gain,cfg.noise_gate,cfg.voice_seconds,cfg.voice_model,cfg.voice_threads,cfg.voice_send as u8,cfg.voice_polish as u8,cfg.corrections as u8,cfg.min_prefix,cfg.profile,cfg.groq_model,cfg.cf_account_id,
         u8::from(cfg.gemini_enabled),u8::from(cfg.openrouter_enabled),
         cfg.gemini_model,
         cfg.ua_dict_path,

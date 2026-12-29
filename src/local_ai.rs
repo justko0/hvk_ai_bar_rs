@@ -1,0 +1,42 @@
+use std::{fs,io::{Read,Write},path::{Path,PathBuf},process::{Command,Stdio},time::{Duration,Instant},sync::atomic::{AtomicBool,Ordering}};
+use std::os::windows::process::CommandExt;
+use sha2::{Digest,Sha256};
+const ZIP:&str="https://github.com/ggml-org/llama.cpp/releases/download/b13648/llama-b13648-bin-win-cpu-x64.zip";
+const ZIP_HASH:&str="7edfeb5d798100fd4ef02e4f739df2473acb46821c09a72fcd8cc6e798ba2884";
+const MODEL:&str="qwen2.5-0.5b-instruct-q4_k_m.gguf";
+const MODEL_HASH:&str="74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db";
+static CANCEL:AtomicBool=AtomicBool::new(false);
+fn dir()->PathBuf{crate::config::base_dir().join("llama-b13648")}
+fn cli()->PathBuf{dir().join("llama-cli.exe")}
+pub fn ready()->bool{cli().is_file()&&dir().join(MODEL).is_file()&&dir().join("verified-v1").is_file()}
+pub fn cancel(){CANCEL.store(true,Ordering::Release);}
+fn sha(path:&Path)->Result<String,String>{let mut f=fs::File::open(path).map_err(|e|e.to_string())?;let mut h=Sha256::new();let mut b=[0u8;65536];loop{let n=f.read(&mut b).map_err(|e|e.to_string())?;if n==0{break}h.update(&b[..n]);}Ok(format!("{:x}",h.finalize()))}
+fn download(url:&str,path:&Path,hash:&str,cap:u64,progress:&impl Fn(&str))->Result<(),String>{
+    if sha(path).ok().as_deref()==Some(hash){return Ok(())}
+    let tmp=path.with_extension("part");let agent=ureq::AgentBuilder::new().redirects(8).timeout_connect(Duration::from_secs(15)).timeout_read(Duration::from_secs(45)).build();
+    let r=agent.get(url).set("User-Agent","HVK-AI-Bar").call().map_err(|e|e.to_string())?;
+    let size=r.header("Content-Length").and_then(|s|s.parse::<u64>().ok());let mut input=r.into_reader();let mut out=fs::File::create(&tmp).map_err(|e|e.to_string())?;
+    let mut n=0u64;let mut b=[0u8;65536];let mut last=0;
+    loop{if CANCEL.load(Ordering::Acquire){return Err("Скасовано".into())}let count=input.read(&mut b).map_err(|e|e.to_string())?;if count==0{break}n+=count as u64;if n>cap{return Err("Download too large".into())}out.write_all(&b[..count]).map_err(|e|e.to_string())?;if n/1048576>last{last=n/1048576;progress(&format!("{} МБ / {} МБ",last,size.unwrap_or(cap)/1048576));}}
+    out.sync_all().map_err(|e|e.to_string())?;drop(out);if sha(&tmp)?!=hash{let _=fs::remove_file(&tmp);return Err("SHA-256 mismatch".into())}
+    if path.exists(){fs::remove_file(path).map_err(|e|e.to_string())?;}fs::rename(tmp,path).map_err(|e|e.to_string())
+}
+pub fn install(progress:impl Fn(&str))->Result<(),String>{
+    CANCEL.store(false,Ordering::Release);let d=dir();fs::create_dir_all(&d).map_err(|e|e.to_string())?;if ready(){return Ok(())}
+    let archive=d.join("runtime.zip");progress("llama.cpp…");download(ZIP,&archive,ZIP_HASH,128*1024*1024,&progress)?;
+    let zip=archive.to_string_lossy().replace('\'',"''");let dest=d.to_string_lossy().replace('\'',"''");
+    let script=format!("$ErrorActionPreference='Stop'; Expand-Archive -LiteralPath '{zip}' -DestinationPath '{dest}' -Force; Get-ChildItem -LiteralPath '{dest}' -Recurse -File | Where-Object {{ $_.DirectoryName -ne '{dest}' -and ($_.Extension -eq '.exe' -or $_.Extension -eq '.dll') }} | Move-Item -Destination '{dest}' -Force");
+    let status=Command::new("powershell.exe").creation_flags(0x08000000).args(["-NoProfile","-NonInteractive","-Command",&script]).status().map_err(|e|e.to_string())?;
+    if !status.success()||!cli().is_file(){return Err("llama.cpp extraction failed".into())}let _=fs::remove_file(archive);
+    progress("Qwen 0.5B · ~491 МБ");download(&format!("https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/{MODEL}"),&d.join(MODEL),MODEL_HASH,550*1024*1024,&progress)?;
+    fs::write(d.join("verified-v1"),MODEL_HASH).map_err(|e|e.to_string())
+}
+pub fn complete(system:&str,prompt:&str,tokens:usize,valid:&impl Fn()->bool)->Result<String,String>{
+    if !ready()||!valid(){return Err("Local AI unavailable".into())}
+    let text=format!("{system}\n\n{prompt}");
+    let mut child=Command::new(cli()).current_dir(dir()).creation_flags(0x08000000).arg("-m").arg(dir().join(MODEL)).args(["-p",&text,"--single-turn","--no-display-prompt","--simple-io","-n",&tokens.min(256).to_string(),"-c","2048","-t","2","--temp","0.0","-ngl","0"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e|e.to_string())?;
+    let mut stdout=child.stdout.take().ok_or_else(||"Missing stdout".to_string())?;let reader=std::thread::spawn(move||{let mut out=Vec::new();let _=stdout.by_ref().take(65536).read_to_end(&mut out);out});
+    let start=Instant::now();
+    loop{if !valid()||start.elapsed()>Duration::from_secs(8){let _=child.kill();let _=child.wait();let _=reader.join();return Err("Local AI timeout".into())}match child.try_wait(){Ok(Some(status))=>{let out=reader.join().unwrap_or_default();if !status.success(){return Err("Local AI failed".into())}return String::from_utf8(out).map(|s|s.trim().to_owned()).map_err(|e|e.to_string())},Ok(None)=>std::thread::sleep(Duration::from_millis(40)),Err(e)=>{let _=child.kill();let _=child.wait();return Err(e.to_string())}}}
+}
+

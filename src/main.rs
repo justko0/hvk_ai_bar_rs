@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod ai;
+mod router;
+mod local_ai;
 mod config;
 mod dict_dl;
 mod overlay;

@@ -550,14 +550,12 @@ impl WorkerState {
         if local.len() < self.cfg.num_suggestions
             && self.pred.as_ref().is_some_and(|p|p.confidence(&snapshot)<self.cfg.threshold)
             && self.cfg.learn_enabled
-            && ((self.cfg.openrouter_enabled && !self.cfg.openrouter_key.is_empty()) || (self.cfg.gemini_enabled && !self.cfg.gemini_api_key.trim().is_empty()))
+            && crate::router::TextRoute::from_config(&self.cfg).available()
         {
             let shared_cb = Arc::clone(&self.shared);
             let blocked=self.pred.as_ref().map(|p|p.model.blocked.clone()).unwrap_or_default();
             self.shared.ai.spawn_fetch(
-                if self.cfg.openrouter_enabled && !self.cfg.openrouter_key.is_empty(){self.cfg.openrouter_key.clone()}else{self.cfg.gemini_api_key.clone()},
-                self.cfg.gemini_model.clone(),
-                self.cfg.openrouter_enabled && !self.cfg.openrouter_key.is_empty(),
+                crate::router::TextRoute::from_config(&self.cfg),
                 snapshot,
                 local,
                 self.cfg.num_suggestions,
@@ -1385,7 +1383,7 @@ fn trigger_voice_stop(sh: &Arc<AppShared>) {
         .map(|c| {
             (
                 voice::VoiceConfig {
-                    offline: c.offline,
+                    offline: c.offline, cloud_first:c.cloud_first, local_ai:c.local_ai, openrouter_key:if c.openrouter_enabled{c.openrouter_key.clone()}else{String::new()},
                     model:c.voice_model.clone(), threads:c.voice_threads,smart_punct:c.smart_punct,polish:c.voice_polish,
                     gemini_api_key: c.gemini_api_key.clone(),
                     gemini_model: c.gemini_model.clone(),
@@ -1400,7 +1398,7 @@ fn trigger_voice_stop(sh: &Arc<AppShared>) {
         .unwrap_or_else(|_| {
             (
                 voice::VoiceConfig {
-                    offline: true,
+                    offline: true, cloud_first:false, local_ai:false, openrouter_key:String::new(),
                     model:"base".into(),threads:4,smart_punct:true,polish:false,
                     gemini_api_key: String::new(),
                     gemini_model: String::new(),
@@ -1506,7 +1504,7 @@ unsafe fn run_menu_command(hwnd:HWND,sh:&Arc<AppShared>,cmd:u32){
             });
         }
         1106=>{
-            let msg = voice::stats_summary();
+            let msg = format!("{}\n\nAI router:\n{}",voice::stats_summary(),crate::router::summary());
             MessageBoxW(hwnd, wide(&msg).as_ptr(), wide("Статистика квот голосу").as_ptr(), 0);
         }
         GEMINI => {
@@ -1808,7 +1806,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         .map(|c| {
                             (
                                 voice::VoiceConfig {
-                                    offline: c.offline,
+                                    offline: c.offline, cloud_first:c.cloud_first, local_ai:c.local_ai, openrouter_key:if c.openrouter_enabled{c.openrouter_key.clone()}else{String::new()},
                     model:c.voice_model.clone(), threads:c.voice_threads,smart_punct:c.smart_punct,polish:c.voice_polish,
                                     gemini_api_key: c.gemini_api_key.clone(),
                                     gemini_model: c.gemini_model.clone(),
@@ -1824,7 +1822,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         .unwrap_or_else(|_| {
                             (
                                 voice::VoiceConfig {
-                                    offline: true,
+                                    offline: true, cloud_first:false, local_ai:false, openrouter_key:String::new(),
                     model:"base".into(),threads:4,smart_punct:true,polish:false,
                                     gemini_api_key: String::new(),
                                     gemini_model: String::new(),
