@@ -46,9 +46,8 @@ pub fn is_word_char(c: char) -> bool {
 }
 
 pub fn has_bad_chars(s: &str) -> bool {
-    s.chars().any(|c| {
-        matches!(c, 'ы' | 'э' | 'ъ' | 'ё' | 'Ы' | 'Э' | 'Ъ' | 'Ё') || c.is_ascii_digit()
-    })
+    s.chars()
+        .any(|c| matches!(c, 'ы' | 'э' | 'ъ' | 'ё' | 'Ы' | 'Э' | 'Ъ' | 'Ё') || c.is_ascii_digit())
 }
 
 pub fn is_short_word(w: &str) -> bool {

@@ -263,10 +263,13 @@ pub fn paste_text_instantly(text: &str, backspace_count: usize) -> bool {
                 events.len() as u32,
                 events.as_ptr(),
                 size_of::<INPUT>() as i32,
-            )==events.len() as u32;
+            ) == events.len() as u32;
         }
     }
     true
 }
 
-pub fn send_enter()->bool{let events=[vk_input(0x0d,0),vk_input(0x0d,KEYEVENTF_KEYUP)];unsafe{SendInput(2,events.as_ptr(),size_of::<INPUT>() as i32)==2}}
+pub fn send_enter() -> bool {
+    let events = [vk_input(0x0d, 0), vk_input(0x0d, KEYEVENTF_KEYUP)];
+    unsafe { SendInput(2, events.as_ptr(), size_of::<INPUT>() as i32) == 2 }
+}

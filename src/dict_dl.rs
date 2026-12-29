@@ -31,9 +31,9 @@ const EN_MAX_WORDS: usize = 50_000;
 const MAX_BODY_BYTES: u64 = 80 * 1024 * 1024;
 
 const EN_JUNK: &[&str] = &[
-    "ll", "ve", "re", "didn", "don", "isn", "doesn", "wasn", "couldn", "wouldn", "shouldn",
-    "aren", "haven", "hasn", "weren", "hadn", "ain", "em", "mm", "hmm", "uh", "um", "ah", "oh",
-    "ha", "huh", "ya", "yeah",
+    "ll", "ve", "re", "didn", "don", "isn", "doesn", "wasn", "couldn", "wouldn", "shouldn", "aren",
+    "haven", "hasn", "weren", "hadn", "ain", "em", "mm", "hmm", "uh", "um", "ah", "oh", "ha",
+    "huh", "ya", "yeah",
 ];
 
 const STARTER_UK: &[&str] = &[
@@ -139,7 +139,10 @@ fn http_get_text(agent: &ureq::Agent, urls: &[&str]) -> Option<String> {
 }
 
 fn normalize_word(s: &str) -> String {
-    s.chars().map(norm_apos).flat_map(char::to_lowercase).collect()
+    s.chars()
+        .map(norm_apos)
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 fn parse_freq_lines(
@@ -342,15 +345,17 @@ fn build_en_scores(agent: &ureq::Agent, cb: &dyn Fn(&str)) -> HashMap<String, i6
 fn write_dic(path: &Path, scores: &HashMap<String, i64>) -> Result<(), String> {
     let mut ordered: Vec<(&String, &i64)> = scores.iter().collect();
     ordered.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
-    let tmp=path.with_extension(format!("dic.{}.tmp",std::process::id()));
+    let tmp = path.with_extension(format!("dic.{}.tmp", std::process::id()));
     let file = File::create(&tmp).map_err(|e| e.to_string())?;
     let mut w = BufWriter::new(file);
     for (word, wt) in ordered {
         writeln!(w, "{word}\t{wt}").map_err(|e| e.to_string())?;
     }
-    w.flush().and_then(|_|w.get_ref().sync_all()).map_err(|e|e.to_string())?;
+    w.flush()
+        .and_then(|_| w.get_ref().sync_all())
+        .map_err(|e| e.to_string())?;
     drop(w);
-    fs::rename(tmp,path).map_err(|e|e.to_string())
+    fs::rename(tmp, path).map_err(|e| e.to_string())
 }
 
 fn split_tokens(phrase: &str, ok_char: fn(char) -> bool) -> Vec<String> {
@@ -407,14 +412,16 @@ fn seed_context_db(db_path: &Path) -> Result<(), String> {
             "INSERT INTO user_words (word, freq) VALUES (?1, ?2) \
              ON CONFLICT(word) DO UPDATE SET freq = MAX(freq, excluded.freq)",
             params![w, f],
-        ).map_err(|e|e.to_string())?;
+        )
+        .map_err(|e| e.to_string())?;
     }
     for ((ctx, nxt), f) in ng_rows {
         conn.execute(
             "INSERT INTO ngrams (ctx, next, freq) VALUES (?1, ?2, ?3) \
              ON CONFLICT(ctx, next) DO UPDATE SET freq = MAX(freq, excluded.freq)",
             params![ctx, nxt, f],
-        ).map_err(|e|e.to_string())?;
+        )
+        .map_err(|e| e.to_string())?;
     }
     conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
     Ok(())

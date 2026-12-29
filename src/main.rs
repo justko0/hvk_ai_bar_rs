@@ -1,20 +1,20 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod ai;
 mod adaptive;
-mod capture;
-mod focus;
-mod privacy;
-mod quality;
-mod vault;
+mod ai;
 mod archive;
-mod router;
-mod local_ai;
+mod capture;
 mod config;
 mod dict_dl;
+mod focus;
+mod local_ai;
 mod overlay;
 mod predictor;
+mod privacy;
+mod quality;
+mod router;
 mod text;
+mod vault;
 mod voice;
 mod win_hvk;
 
@@ -36,17 +36,30 @@ fn show_error(msg: &str) {
 }
 
 // A named kernel object exists for the lifetime of the process, including startup.
-#[link(name="kernel32")]
-extern "system" { fn CreateMutexW(attributes:*const core::ffi::c_void,owner:i32,name:*const u16)->isize; }
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateMutexW(attributes: *const core::ffi::c_void, owner: i32, name: *const u16) -> isize;
+}
 struct Instance(isize);
-impl Drop for Instance { fn drop(&mut self){unsafe{windows_sys::Win32::Foundation::CloseHandle(self.0);}} }
+impl Drop for Instance {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
 fn main() {
-    let name=win_hvk::wide("Local\\HVK_AI_Bar_Single_Instance_v1");
-    let mutex=unsafe{CreateMutexW(std::ptr::null(),0,name.as_ptr())};
-    let err=unsafe{windows_sys::Win32::Foundation::GetLastError()};
-    if mutex==0{show_error("Не вдалося запустити захист від повторного запуску");return;}
-    let _instance=Instance(mutex);
-    if err==183{return;}
+    let name = win_hvk::wide("Local\\HVK_AI_Bar_Single_Instance_v1");
+    let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+    if mutex == 0 {
+        show_error("Не вдалося запустити захист від повторного запуску");
+        return;
+    }
+    let _instance = Instance(mutex);
+    if err == 183 {
+        return;
+    }
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
@@ -81,7 +94,11 @@ fn main() {
         }
     }
 
-    let pred = predictor::SwiftPredictor::new_with_profile(&cfg.ua_dict_path, &cfg.en_dict_path, &cfg.profile);
+    let pred = predictor::SwiftPredictor::new_with_profile(
+        &cfg.ua_dict_path,
+        &cfg.en_dict_path,
+        &cfg.profile,
+    );
     if let Err(err) = overlay::run(cfg, pred) {
         show_error(&format!("Помилка запуску HVK AI Bar:\n{err}"));
     }

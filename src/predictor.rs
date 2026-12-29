@@ -1,16 +1,18 @@
-use crate::{quality,adaptive};
-use std::sync::Arc;
+use crate::{adaptive, quality};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection};
 
 use crate::config::resolve_db_path_for_profile;
-use crate::text::{cap_first, clean_token, detect_lang, is_dic_word, norm_apos, valid_len, Lang, BOS};
+use crate::text::{
+    cap_first, clean_token, detect_lang, is_dic_word, norm_apos, valid_len, Lang, BOS,
+};
 
 pub const NG_USER_INC: i64 = 5;
 pub const NG_STARTER: i64 = 8;
@@ -20,44 +22,59 @@ const MAX_NGRAMS: i64 = 300_000;
 const BUCKET_REBUILD_COOLDOWN: Duration = Duration::from_secs(30);
 
 pub(crate) enum DbOp {
-    Feedback(String,f64,i64),
+    Feedback(String, f64, i64),
     Word(String, i64),
     Ngram(String, String, i64),
     Stop,
 }
 
-pub(crate) fn recover(c:&mut Connection,path:&Path)->rusqlite::Result<()>{
-    let pending=path.with_extension("pending.db");
-    if !pending.exists(){return Ok(())}
-    c.execute("ATTACH DATABASE ?1 AS pending",[pending.to_string_lossy().as_ref()])?;
-    let result=(||->rusqlite::Result<()>{
-        let tx=c.transaction()?;
-        for table in ["user_words","feedback","ngrams"]{
+pub(crate) fn recover(c: &mut Connection, path: &Path) -> rusqlite::Result<()> {
+    let pending = path.with_extension("pending.db");
+    if !pending.exists() {
+        return Ok(());
+    }
+    c.execute(
+        "ATTACH DATABASE ?1 AS pending",
+        [pending.to_string_lossy().as_ref()],
+    )?;
+    let result = (|| -> rusqlite::Result<()> {
+        let tx = c.transaction()?;
+        for table in ["user_words", "feedback", "ngrams"] {
             tx.execute_batch(&format!("INSERT OR REPLACE INTO main.{table} SELECT * FROM pending.{table};DELETE FROM pending.{table};"))?;
         }
         tx.commit()
     })();
     c.execute_batch("DETACH DATABASE pending;")?;
     result?;
-    let _=fs::remove_file(pending);
+    let _ = fs::remove_file(pending);
     Ok(())
 }
 fn backup(c: &Connection, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     if !c.query_row("SELECT EXISTS(SELECT 1 FROM user_words) OR EXISTS(SELECT 1 FROM feedback) OR EXISTS(SELECT 1 FROM ngrams WHERE ctx LIKE '@%')", [], |r| r.get::<_,bool>(0))? { return Ok(()); }
-    let day = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs()/86400;
+    let day = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs()
+        / 86400;
     let dir = path.with_extension("backups");
     fs::create_dir_all(&dir)?;
     let dest = dir.join(format!("{day}.db"));
-    if dest.exists() { return Ok(()); }
+    if dest.exists() {
+        return Ok(());
+    }
     let tmp = dir.join(format!("{day}-{}.tmp", std::process::id()));
     c.execute("VACUUM INTO ?1", [tmp.to_string_lossy().as_ref()])?;
-    fs::rename(tmp,dest)?;
-    let mut copies: Vec<_> = fs::read_dir(dir)?.flatten().filter_map(|e| {
-        let name = e.file_name().into_string().ok()?;
-        Some((name.strip_suffix(".db")?.parse::<u64>().ok()?,e.path()))
-    }).collect();
+    fs::rename(tmp, dest)?;
+    let mut copies: Vec<_> = fs::read_dir(dir)?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            Some((name.strip_suffix(".db")?.parse::<u64>().ok()?, e.path()))
+        })
+        .collect();
     copies.sort();
-    for (_,file) in copies.into_iter().rev().skip(7) { fs::remove_file(file)?; }
+    for (_, file) in copies.into_iter().rev().skip(7) {
+        fs::remove_file(file)?;
+    }
     Ok(())
 }
 
@@ -75,7 +92,7 @@ pub fn clear_learned_memory(db_path: &Path) -> rusqlite::Result<()> {
     }
     let mut conn = Connection::open(db_path)?;
     init_schema(&conn)?;
-    recover(&mut conn,db_path)?;
+    recover(&mut conn, db_path)?;
     conn.execute_batch("BEGIN IMMEDIATE")?;
     conn.execute("DELETE FROM user_words", [])?;
     conn.execute("DELETE FROM feedback", [])?;
@@ -87,7 +104,7 @@ pub fn clear_learned_memory(db_path: &Path) -> rusqlite::Result<()> {
 }
 
 pub struct SwiftPredictor {
-    pub corrections_enabled:bool,
+    pub corrections_enabled: bool,
     pub model: adaptive::Model,
     pub db_path: PathBuf,
     storage_dir: PathBuf,
@@ -109,10 +126,10 @@ pub struct SwiftPredictor {
 impl SwiftPredictor {
     #[cfg(test)]
     pub fn new(ua_dict_path: &str, en_dict_path: &str) -> Self {
-        Self::new_with_profile(ua_dict_path,en_dict_path,"personal")
+        Self::new_with_profile(ua_dict_path, en_dict_path, "personal")
     }
-    pub fn new_with_profile(ua_dict_path:&str,en_dict_path:&str,profile:&str)->Self {
-        let db_path = resolve_db_path_for_profile(ua_dict_path, en_dict_path,profile);
+    pub fn new_with_profile(ua_dict_path: &str, en_dict_path: &str, profile: &str) -> Self {
+        let db_path = resolve_db_path_for_profile(ua_dict_path, en_dict_path, profile);
         let storage_dir = db_path
             .parent()
             .map(|p| p.to_path_buf())
@@ -122,7 +139,7 @@ impl SwiftPredictor {
         let writer = thread::spawn(move || Self::writer_loop(writer_db_path, db_rx));
 
         let mut pred = Self {
-            corrections_enabled:true,
+            corrections_enabled: true,
             model: adaptive::Model::default(),
             db_path,
             storage_dir,
@@ -145,73 +162,108 @@ impl SwiftPredictor {
     }
 
     fn writer_loop(db_path: PathBuf, rx: mpsc::Receiver<DbOp>) {
-        let mut connection:Option<Connection>=None;
+        let mut connection: Option<Connection> = None;
         let mut batch = Vec::new();
-        let log=db_path.with_extension("write-error.log");
-        let mut failures=0;
+        let log = db_path.with_extension("write-error.log");
+        let mut failures = 0;
 
         let mut done = false;
         while !done || !batch.is_empty() {
-            if batch.is_empty() { match rx.recv() {
-                Ok(DbOp::Stop) | Err(_) => break,
-                Ok(op) => batch.push(op),
-            } }
-            let since=Instant::now();
-            while batch.len() < 200 && !done && since.elapsed()<Duration::from_millis(250) {
+            if batch.is_empty() {
+                match rx.recv() {
+                    Ok(DbOp::Stop) | Err(_) => break,
+                    Ok(op) => batch.push(op),
+                }
+            }
+            let since = Instant::now();
+            while batch.len() < 200 && !done && since.elapsed() < Duration::from_millis(250) {
                 match rx.recv_timeout(Duration::from_millis(75)) {
-                    Ok(DbOp::Stop) | Err(RecvTimeoutError::Disconnected) => { done = true; break; }
+                    Ok(DbOp::Stop) | Err(RecvTimeoutError::Disconnected) => {
+                        done = true;
+                        break;
+                    }
                     Err(RecvTimeoutError::Timeout) => break,
                     Ok(op) => batch.push(op),
                 }
             }
-            let save = |c:&mut Connection| -> rusqlite::Result<()> {
+            let save = |c: &mut Connection| -> rusqlite::Result<()> {
                 let tx = c.transaction()?;
                 for op in &batch {
                     match op {
-                        DbOp::Feedback(k,v,d) => { tx.execute("INSERT OR REPLACE INTO feedback VALUES (?1,?2,?3)",params![k,v,d])?; }
-                        DbOp::Word(w,f) => { tx.execute("INSERT OR REPLACE INTO user_words(word,freq) VALUES (?1,?2)",params![w,f])?; }
-                        DbOp::Ngram(k,w,f) => { tx.execute("INSERT OR REPLACE INTO ngrams(ctx,next,freq) VALUES (?1,?2,?3)",params![k,w,f])?; }
+                        DbOp::Feedback(k, v, d) => {
+                            tx.execute(
+                                "INSERT OR REPLACE INTO feedback VALUES (?1,?2,?3)",
+                                params![k, v, d],
+                            )?;
+                        }
+                        DbOp::Word(w, f) => {
+                            tx.execute(
+                                "INSERT OR REPLACE INTO user_words(word,freq) VALUES (?1,?2)",
+                                params![w, f],
+                            )?;
+                        }
+                        DbOp::Ngram(k, w, f) => {
+                            tx.execute(
+                                "INSERT OR REPLACE INTO ngrams(ctx,next,freq) VALUES (?1,?2,?3)",
+                                params![k, w, f],
+                            )?;
+                        }
                         DbOp::Stop => {}
                     }
                 }
                 tx.commit()
             };
-            let result=(||->rusqlite::Result<()>{
-                if connection.is_none(){
-                    let mut c=Connection::open(&db_path)?;
+            let result = (|| -> rusqlite::Result<()> {
+                if connection.is_none() {
+                    let mut c = Connection::open(&db_path)?;
                     c.busy_timeout(Duration::from_millis(900))?;
                     init_schema(&c)?;
-                    recover(&mut c,&db_path)?;
-                    connection=Some(c);
+                    recover(&mut c, &db_path)?;
+                    connection = Some(c);
                 }
                 save(connection.as_mut().unwrap())
             })();
-            if result.is_ok(){
-                if failures>0 || log.exists(){let _=fs::remove_file(&log);}
-                batch.clear();failures=0;
-            }else{
-                connection=None;
-                failures+=1;
-                let _=fs::write(&log,"SQLite unavailable. Pending changes will be retried.");
-                let fallback=(||->rusqlite::Result<()>{
-                    let mut c=Connection::open(db_path.with_extension("pending.db"))?;
+            if result.is_ok() {
+                if failures > 0 || log.exists() {
+                    let _ = fs::remove_file(&log);
+                }
+                batch.clear();
+                failures = 0;
+            } else {
+                connection = None;
+                failures += 1;
+                let _ = fs::write(&log, "SQLite unavailable. Pending changes will be retried.");
+                let fallback = (|| -> rusqlite::Result<()> {
+                    let mut c = Connection::open(db_path.with_extension("pending.db"))?;
                     init_schema(&c)?;
                     save(&mut c)
                 })();
-                if fallback.is_ok(){batch.clear();failures=0;}
-                else if failures<4 {
+                if fallback.is_ok() {
+                    batch.clear();
+                    failures = 0;
+                } else if failures < 4 {
                     thread::sleep(Duration::from_millis(250));
                     continue;
-                }else{
-                    let _=fs::write(&log,"Both SQLite stores failed. Some changes could not be saved.");
-                    if done{break}
+                } else {
+                    let _ = fs::write(
+                        &log,
+                        "Both SQLite stores failed. Some changes could not be saved.",
+                    );
+                    if done {
+                        break;
+                    }
                     thread::sleep(Duration::from_millis(500));
                     {
-                        for _ in 0..4096 {match rx.try_recv(){
-                            Ok(DbOp::Stop)|Err(mpsc::TryRecvError::Disconnected)=>{done=true;break},
-                            Ok(op)=>batch.push(op),
-                            Err(_)=>break
-                        }}
+                        for _ in 0..4096 {
+                            match rx.try_recv() {
+                                Ok(DbOp::Stop) | Err(mpsc::TryRecvError::Disconnected) => {
+                                    done = true;
+                                    break;
+                                }
+                                Ok(op) => batch.push(op),
+                                Err(_) => break,
+                            }
+                        }
                     }
                 }
             }
@@ -263,7 +315,11 @@ impl SwiftPredictor {
             return;
         };
         let text = Self::decode_text(&bytes);
-        let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        let lines: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
         if lines.is_empty() {
             return;
         }
@@ -321,35 +377,55 @@ impl SwiftPredictor {
         if !en_dict_path.is_empty() {
             self.read_dic_file(Path::new(en_dict_path), Some(Lang::En), 0);
         }
-        let custom_dic = self.storage_dir.join(if self.db_path.ends_with("hvk_work.db") {"work.dic"} else {"custom.dic"});
+        let custom_dic = self
+            .storage_dir
+            .join(if self.db_path.ends_with("hvk_work.db") {
+                "work.dic"
+            } else {
+                "custom.dic"
+            });
         for li in 0..2 {
             let mut common: Vec<_> = self.freq[li].iter().filter(|(_, f)| **f > 4).collect();
             common.sort_unstable_by(|(a, fa), (b, fb)| fb.cmp(fa).then_with(|| a.cmp(b)));
             if let Some((_, threshold)) = common.get(9999) {
                 let cutoff = **threshold;
-                self.everyday[li] = common.iter().take_while(|(_, f)| **f >= cutoff)
-                    .map(|(w, _)| (*w).clone()).collect();
+                self.everyday[li] = common
+                    .iter()
+                    .take_while(|(_, f)| **f >= cutoff)
+                    .map(|(w, _)| (*w).clone())
+                    .collect();
             }
         }
         self.read_dic_file(&custom_dic, None, 50);
 
         if let Ok(mut conn) = Connection::open(&self.db_path) {
             let _ = init_schema(&conn);
-            if recover(&mut conn,&self.db_path).is_err(){let _=fs::write(self.db_path.with_extension("write-error.log"),"Recovery pending");}
-            self.model = adaptive::Model::load(&conn,self.db_tx.clone());
+            if recover(&mut conn, &self.db_path).is_err() {
+                let _ = fs::write(
+                    self.db_path.with_extension("write-error.log"),
+                    "Recovery pending",
+                );
+            }
+            self.model = adaptive::Model::load(&conn, self.db_tx.clone());
             let path = self.db_path.with_extension("shortcuts.txt");
-            if !cfg!(test) && !path.exists() { let _ = fs::write(&path,"# код=повна фраза\n"); }
+            if !cfg!(test) && !path.exists() {
+                let _ = fs::write(&path, "# код=повна фраза\n");
+            }
             if let Ok(text) = fs::read_to_string(path) {
                 for line in text.lines().filter(|l| !l.starts_with('#')) {
-                    if let Some((key,val)) = line.split_once('=') {
+                    if let Some((key, val)) = line.split_once('=') {
                         if !key.trim().is_empty() && !val.trim().is_empty() && val.len() <= 500 {
-                            self.model.shortcuts.insert(clean_token(key),val.trim().to_string());
+                            self.model
+                                .shortcuts
+                                .insert(clean_token(key), val.trim().to_string());
                         }
                     }
                 }
             }
             Self::migrate_old_tables(&conn);
-            if backup(&conn, &self.db_path).is_ok() { Self::prune_ngrams(&conn); }
+            if backup(&conn, &self.db_path).is_ok() {
+                Self::prune_ngrams(&conn);
+            }
 
             if let Ok(mut stmt) = conn.prepare("SELECT word, freq FROM user_words") {
                 if let Ok(rows) =
@@ -359,10 +435,14 @@ impl SwiftPredictor {
                         let w = clean_token(&row.0);
                         if valid_len(&w) {
                             let lang = detect_lang(&w);
-                            let count = if row.1 == 300 { 1 } else { match self.freq[lang.idx()].get(&w) {
-                                Some(base) => row.1.saturating_sub(*base) / LEARN_BOOST,
-                                None => 2 + row.1.saturating_sub(LEARN_NEW_FREQ) / LEARN_BOOST,
-                            }};
+                            let count = if row.1 == 300 {
+                                1
+                            } else {
+                                match self.freq[lang.idx()].get(&w) {
+                                    Some(base) => row.1.saturating_sub(*base) / LEARN_BOOST,
+                                    None => 2 + row.1.saturating_sub(LEARN_NEW_FREQ) / LEARN_BOOST,
+                                }
+                            };
                             self.uses.insert(w.clone(), count.max(1));
                             self.set_word(lang, &w, row.1, true, false);
                         }
@@ -432,9 +512,11 @@ impl SwiftPredictor {
             DELETE FROM feedback WHERE v=0.0 AND instr(k,':')=0;
             DELETE FROM feedback WHERE (k LIKE 'ctx:%' OR k LIKE 'miss:%' OR k LIKE 'fix:%') AND d < CAST(strftime('%s','now') AS INTEGER)/86400-365 AND ABS(v)<0.3;");
         if n > MAX_NGRAMS {
-            let _ = conn.execute("DELETE FROM ngrams WHERE rowid IN
+            let _ = conn.execute(
+                "DELETE FROM ngrams WHERE rowid IN
                 (SELECT rowid FROM ngrams ORDER BY freq ASC, rowid ASC LIMIT ?1)",
-                params![n - MAX_NGRAMS]);
+                params![n - MAX_NGRAMS],
+            );
         }
     }
     fn ng_add_mem(&mut self, ctx: &str, nxt: &str, value: i64, replace: bool) -> i64 {
@@ -486,7 +568,10 @@ impl SwiftPredictor {
         self.model.touch(&w);
         let _ = self.db_tx.send(DbOp::Word(w.clone(), new_f));
 
-        let start = history.len().saturating_sub(5).max(history.iter().rposition(|w| w == BOS).unwrap_or(0));
+        let start = history
+            .len()
+            .saturating_sub(5)
+            .max(history.iter().rposition(|w| w == BOS).unwrap_or(0));
         let hist = &history[start..];
         for n in 1..=5 {
             if hist.len() < n {
@@ -508,10 +593,13 @@ impl SwiftPredictor {
     }
 
     fn next_dist(&self, context: &[String]) -> HashMap<String, f64> {
-        let start = context.len().saturating_sub(5).max(context.iter().rposition(|w| w == BOS).unwrap_or(0));
+        let start = context
+            .len()
+            .saturating_sub(5)
+            .max(context.iter().rposition(|w| w == BOS).unwrap_or(0));
         let ctx = &context[start..];
         let mut dist: HashMap<String, f64> = HashMap::new();
-        for &(n, wt) in &[(5usize,0.4f64),(4,0.28),(3,0.22),(2,0.12),(1,0.08)] {
+        for &(n, wt) in &[(5usize, 0.4f64), (4, 0.28), (3, 0.22), (2, 0.12), (1, 0.08)] {
             if ctx.len() < n {
                 continue;
             }
@@ -524,16 +612,19 @@ impl SwiftPredictor {
             }
         }
         for n in (1..=ctx.len()).rev() {
-            let key = format!("@{}", ctx[ctx.len()-n..].join(" "));
+            let key = format!("@{}", ctx[ctx.len() - n..].join(" "));
             if let Some(personal) = self.ngrams.get(&key) {
                 let mut matched = false;
                 for (word, &count) in personal {
                     if count >= 2 {
-                        *dist.entry(word.clone()).or_default() += 2.0 + (count as f64).ln() * n as f64;
+                        *dist.entry(word.clone()).or_default() +=
+                            2.0 + (count as f64).ln() * n as f64;
                         matched = true;
                     }
                 }
-                if matched { break; }
+                if matched {
+                    break;
+                }
             }
         }
         dist
@@ -557,17 +648,24 @@ impl SwiftPredictor {
         chain.push(first.to_string());
         let mut extra = Vec::new();
         for _ in 0..max_extra {
-            if chain.len()>=3 {
-                let mut picked=None;
-                for n in (3..=chain.len().min(5)).rev(){
-                    let key=format!("@{}",chain[chain.len()-n..].join(" "));
-                    if let Some(d)=self.ngrams.get(&key){
-                        if let Some((word,&count))=d.iter().max_by_key(|kv|kv.1){
-                            if count>=2 && count as f64>=0.7*self.ngram_tot[&key] as f64{picked=Some(word.clone());break}
+            if chain.len() >= 3 {
+                let mut picked = None;
+                for n in (3..=chain.len().min(5)).rev() {
+                    let key = format!("@{}", chain[chain.len() - n..].join(" "));
+                    if let Some(d) = self.ngrams.get(&key) {
+                        if let Some((word, &count)) = d.iter().max_by_key(|kv| kv.1) {
+                            if count >= 2 && count as f64 >= 0.7 * self.ngram_tot[&key] as f64 {
+                                picked = Some(word.clone());
+                                break;
+                            }
                         }
                     }
                 }
-                if let Some(word)=picked {chain.push(word.clone());extra.push(word);continue}
+                if let Some(word) = picked {
+                    chain.push(word.clone());
+                    extra.push(word);
+                    continue;
+                }
             }
             if chain.len() < 2 {
                 break;
@@ -599,11 +697,11 @@ impl SwiftPredictor {
         extra
     }
 
-    pub fn confidence(&self,ctx:&[String])->usize{
-        let d=self.next_dist(ctx);
-        let total:f64=d.values().sum();
-        let best=d.values().copied().fold(0.0,f64::max);
-        (100.0*best/(total+0.04)) as usize
+    pub fn confidence(&self, ctx: &[String]) -> usize {
+        let d = self.next_dist(ctx);
+        let total: f64 = d.values().sum();
+        let best = d.values().copied().fold(0.0, f64::max);
+        (100.0 * best / (total + 0.04)) as usize
     }
     pub fn predict_next(&self, context: &[String], limit: usize) -> Vec<String> {
         if context.is_empty() || limit == 0 {
@@ -611,24 +709,33 @@ impl SwiftPredictor {
         }
         let mut dist = self.next_dist(context);
         dist.remove(BOS);
-        let prev=context.last().map(String::as_str).unwrap_or("");
-        let hour=quality::hour();
-        let mut ranked: Vec<(String, f64)> = dist.into_iter().map(|(w,v)|{
-            let prior=quality::prior(prev,&w,hour);
-            (w,v+prior)
-        }).collect();
+        let prev = context.last().map(String::as_str).unwrap_or("");
+        let hour = quality::hour();
+        let mut ranked: Vec<(String, f64)> = dist
+            .into_iter()
+            .map(|(w, v)| {
+                let prior = quality::prior(prev, &w, hour);
+                (w, v + prior)
+            })
+            .collect();
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         for (w, _) in ranked {
-            if self.model.blocked.contains(&w){continue}
+            if self.model.blocked.contains(&w) {
+                continue;
+            }
             if !seen.insert(w.clone()) {
                 continue;
             }
             let mut parts = vec![self.fmt(&w, false)];
             for r in self.extend_phrase(context, &w, 4) {
-                if self.model.blocked.contains(&r)||parts.last().is_some_and(|last|clean_token(last)==r){break}
+                if self.model.blocked.contains(&r)
+                    || parts.last().is_some_and(|last| clean_token(last) == r)
+                {
+                    break;
+                }
                 parts.push(self.fmt(&r, false));
             }
             out.push(parts.join(" "));
@@ -636,15 +743,21 @@ impl SwiftPredictor {
                 break;
             }
         }
-        self.model.rerank(&mut out,context.last().map(String::as_str).unwrap_or(""));
+        self.model
+            .rerank(&mut out, context.last().map(String::as_str).unwrap_or(""));
         out.truncate(limit);
         out
     }
 
-    pub fn learn_edit(&mut self,before:&str,after:&str){
-        if !self.is_known(after)||before.len()>96||after.len()>96{return}
-        let a:Vec<_>=before.chars().collect();let b:Vec<_>=after.chars().collect();
-        if Self::osa(&a,&b,1)==1{self.model.correction(before,after);}
+    pub fn learn_edit(&mut self, before: &str, after: &str) {
+        if !self.is_known(after) || before.len() > 96 || after.len() > 96 {
+            return;
+        }
+        let a: Vec<_> = before.chars().collect();
+        let b: Vec<_> = after.chars().collect();
+        if Self::osa(&a, &b, 1) == 1 {
+            self.model.correction(before, after);
+        }
     }
 
     fn corrections(&self, chars: &[char], lang: Lang) -> HashSet<String> {
@@ -663,13 +776,21 @@ impl SwiftPredictor {
                 buf.truncate(end);
                 buf.extend(middle);
                 buf.extend(&chars[i + skip..]);
-                if dict.contains_key(buf.as_str()) { hits.insert(buf.clone()); }
+                if dict.contains_key(buf.as_str()) {
+                    hits.insert(buf.clone());
+                }
             };
-            if i < chars.len() { check(&[], 1); }
-            if i + 1 < chars.len() { check(&[chars[i + 1], chars[i]], 2); }
+            if i < chars.len() {
+                check(&[], 1);
+            }
+            if i + 1 < chars.len() {
+                check(&[chars[i + 1], chars[i]], 2);
+            }
             for c in alphabet.chars() {
                 check(&[c], 0);
-                if i < chars.len() && chars[i] != c { check(&[c], 1); }
+                if i < chars.len() && chars[i] != c {
+                    check(&[c], 1);
+                }
             }
         }
         hits
@@ -763,7 +884,12 @@ impl SwiftPredictor {
         let first_ch = p_chars[0];
 
         let mut pool: Vec<String> = if p_chars.len() == 1 {
-            let mut v: Vec<String> = self.bucket(lang, first_ch).iter().take(250).cloned().collect();
+            let mut v: Vec<String> = self
+                .bucket(lang, first_ch)
+                .iter()
+                .take(250)
+                .cloned()
+                .collect();
             let seen_pool: HashSet<String> = v.iter().cloned().collect();
             for w in dist.keys() {
                 if w != BOS
@@ -789,47 +915,88 @@ impl SwiftPredictor {
             let context = *dist.get(w).unwrap_or(&0.0);
             if p_chars.len() >= 2 {
                 let repeats = (self.uses.get(w).copied().unwrap_or(0) - 1).clamp(0, 20);
-                base.min(5000.0) + 2800.0 * repeats as f64 * self.model.decay(w) + 4000.0 * context
+                base.min(5000.0)
+                    + 2800.0 * repeats as f64 * self.model.decay(w)
+                    + 4000.0 * context
                     + if context >= 2.0 { 65000.0 } else { 0.0 }
             } else {
                 base + 20_000.0 * context
             }
         };
         let core = &self.everyday[li];
-        let short = p_chars.len() <= 3 && !core.is_empty() && pool.iter().any(|w|
-            core.contains(w) || self.uses.contains_key(w) || dist.contains_key(w));
-        let mut ranked: Vec<_> = pool.drain(..)
-            .filter(|w| !short || core.contains(w) || self.uses.contains_key(w)
-                || dist.contains_key(w) || w == &p)
-            .map(|w| (score_of(&w), w)).collect();
-        let compare = |a: &(f64, String), b: &(f64, String)| {
-            b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
-        };
-        let pool_size=limit.max(40);
+        let short = p_chars.len() <= 3
+            && !core.is_empty()
+            && pool
+                .iter()
+                .any(|w| core.contains(w) || self.uses.contains_key(w) || dist.contains_key(w));
+        let mut ranked: Vec<_> = pool
+            .drain(..)
+            .filter(|w| {
+                !short
+                    || core.contains(w)
+                    || self.uses.contains_key(w)
+                    || dist.contains_key(w)
+                    || w == &p
+            })
+            .map(|w| (score_of(&w), w))
+            .collect();
+        let compare =
+            |a: &(f64, String), b: &(f64, String)| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1));
+        let pool_size = limit.max(40);
         if ranked.len() > pool_size {
             ranked.select_nth_unstable_by(pool_size, compare);
             ranked.truncate(pool_size);
         }
         ranked.sort_by(compare);
-        if self.corrections_enabled && p_chars.len() >= 2 && p_chars.len() <= 36 && !freq.contains_key(&p) {
-            let mut fixes: Vec<_> = self.corrections(&p_chars, lang).into_iter()
+        if self.corrections_enabled
+            && p_chars.len() >= 2
+            && p_chars.len() <= 36
+            && !freq.contains_key(&p)
+        {
+            let mut fixes: Vec<_> = self
+                .corrections(&p_chars, lang)
+                .into_iter()
                 .filter(|w| !w.starts_with(&p))
-                .map(|w| (score_of(&w)+6000.0*self.model.preference(&p,&w)+if quality::adjacent(&p_chars,&w){850.0}else{0.0}, w)).collect();
+                .map(|w| {
+                    (
+                        score_of(&w)
+                            + 6000.0 * self.model.preference(&p, &w)
+                            + if quality::adjacent(&p_chars, &w) {
+                                850.0
+                            } else {
+                                0.0
+                            },
+                        w,
+                    )
+                })
+                .collect();
             fixes.sort_by(compare);
-            for (score,word) in fixes.into_iter().take(3){
-                if p_chars.len()==2 && !ranked.is_empty() && score < ranked[0].0+1500.0 {continue;}
-                if !ranked.iter().any(|(_,w)|w==&word){ranked.push((score,word));}
+            for (score, word) in fixes.into_iter().take(3) {
+                if p_chars.len() == 2 && !ranked.is_empty() && score < ranked[0].0 + 1500.0 {
+                    continue;
+                }
+                if !ranked.iter().any(|(_, w)| w == &word) {
+                    ranked.push((score, word));
+                }
             }
-            ranked.sort_by(compare);ranked.truncate(pool_size);
+            ranked.sort_by(compare);
+            ranked.truncate(pool_size);
         }
-        let prev=context_words.last().map(String::as_str).unwrap_or("");
-        let hour=quality::hour();
-        let mut candidates:Vec<_>=ranked.into_iter().enumerate().filter(|(_,(_,w))|!self.model.blocked.contains(w)).map(|(i,(_,w))|{
-            let score=self.model.score(&w,prev,i)+quality::prior(prev,&w,hour)+self.model.preference(&p,&w);
-            (score,w)
-        }).collect();
-        candidates.sort_by(|a,b|b.0.total_cmp(&a.0));
-        pool.extend(candidates.into_iter().take(limit).map(|(_,w)|w));
+        let prev = context_words.last().map(String::as_str).unwrap_or("");
+        let hour = quality::hour();
+        let mut candidates: Vec<_> = ranked
+            .into_iter()
+            .enumerate()
+            .filter(|(_, (_, w))| !self.model.blocked.contains(w))
+            .map(|(i, (_, w))| {
+                let score = self.model.score(&w, prev, i)
+                    + quality::prior(prev, &w, hour)
+                    + self.model.preference(&p, &w);
+                (score, w)
+            })
+            .collect();
+        candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+        pool.extend(candidates.into_iter().take(limit).map(|(_, w)| w));
 
         let mut seen: HashSet<String> = pool.iter().cloned().collect();
         let mut results: Vec<String> = pool.into_iter().map(|w| self.fmt(&w, is_cap)).collect();
@@ -843,7 +1010,10 @@ impl SwiftPredictor {
                 if seen.contains(w) {
                     continue;
                 }
-                let lw=w.chars().count();if lw.abs_diff(lp)>max_d && lw<=lp{continue;}
+                let lw = w.chars().count();
+                if lw.abs_diff(lp) > max_d && lw <= lp {
+                    continue;
+                }
                 let wc: Vec<char> = w.chars().collect();
                 let lw = wc.len();
                 let mut d_opt = None;
@@ -875,24 +1045,29 @@ impl SwiftPredictor {
                 results.push(self.fmt(&w, is_cap));
             }
         }
-        if limit >= 2 && (3..=35).contains(&p_chars.len()) && !self.is_known(&p)
+        if limit >= 2
+            && (3..=35).contains(&p_chars.len())
+            && !self.is_known(&p)
             && !results.iter().any(|s| clean_token(s) == p)
         {
             results.insert(1.min(results.len()), prefix.to_string());
             results.truncate(limit);
         }
-        results.retain(|w|!self.model.blocked.contains(&adaptive::first(w)));
+        results.retain(|w| !self.model.blocked.contains(&adaptive::first(w)));
         if self.corrections_enabled && p_chars.len() >= 2 && !self.is_known(&p) {
             if let Some(other) = adaptive::layout(&p) {
                 if self.is_known(&other) && !self.model.blocked.contains(&other) {
-                    results.insert(0,self.fmt(&other,is_cap));
+                    results.insert(0, self.fmt(&other, is_cap));
                 }
             }
         }
         if let Some(expansion) = self.model.shortcuts.get(&p) {
-            if !self.model.blocked.contains(&adaptive::first(expansion)) { results.insert(0,expansion.clone()); }
+            if !self.model.blocked.contains(&adaptive::first(expansion)) {
+                results.insert(0, expansion.clone());
+            }
         }
-        let mut unique=HashSet::new();results.retain(|s|unique.insert(clean_token(s)));
+        let mut unique = HashSet::new();
+        results.retain(|s| unique.insert(clean_token(s)));
         results.truncate(limit);
         results
     }
@@ -927,14 +1102,23 @@ mod tests {
                 p.learn("зумокіт", &[]);
             }
             assert!(p.is_known("зумокіт"));
-            for (prefix, word) in [("пр","привіт"),("ма","магазин"),("he","hello")] {
+            for (prefix, word) in [("пр", "привіт"), ("ма", "магазин"), ("he", "hello")]
+            {
                 if first {
-                    for _ in 0..3 { p.learn(word, &[]); }
+                    for _ in 0..3 {
+                        p.learn(word, &[]);
+                    }
                 }
                 assert_eq!(p.get_prefix_matches(prefix, &[], 1, false), vec![word]);
-                assert_eq!(p.get_prefix_matches(prefix, &[], 1, true), vec![cap_first(word)]);
+                assert_eq!(
+                    p.get_prefix_matches(prefix, &[], 1, true),
+                    vec![cap_first(word)]
+                );
             }
-            assert!(p.get_prefix_matches("pr", &[], 3, false).iter().all(|w| w != "привіт"));
+            assert!(p
+                .get_prefix_matches("pr", &[], 3, false)
+                .iter()
+                .all(|w| w != "привіт"));
             let hello = vec!["привіт".to_string()];
             let how = vec!["привіт".to_string(), "як".to_string()];
             if first {
@@ -952,26 +1136,54 @@ mod tests {
             assert_eq!(early[0], "привіт");
             assert!(!early.iter().any(|w| w == "призма"));
             assert_eq!(p.get_prefix_matches("приз", &[], 1, false), vec!["призма"]);
-            for typo in ["пивіт", "приивіт", "привит", "првиіт", "оривіт", "ривіт", "првіт", "пирвіт", "привіь", "ghbdsn"] {
-                assert_eq!(p.get_prefix_matches(typo, &[], 1, false), vec!["привіт"], "{typo}");
+            for typo in [
+                "пивіт",
+                "приивіт",
+                "привит",
+                "првиіт",
+                "оривіт",
+                "ривіт",
+                "првіт",
+                "пирвіт",
+                "привіь",
+                "ghbdsn",
+            ] {
+                assert_eq!(
+                    p.get_prefix_matches(typo, &[], 1, false),
+                    vec!["привіт"],
+                    "{typo}"
+                );
             }
-            p.learn_edit("привт","привіт");
-            assert!(p.model.preference("привт","привіт")>0.0);
+            p.learn_edit("привт", "привіт");
+            assert!(p.model.preference("привт", "привіт") > 0.0);
             for i in 0..12 {
-                let word=format!("test{}",(b'a'+i) as char);
-                p.set_word(Lang::En,&word,5000-i as i64,false,true);
+                let word = format!("test{}", (b'a' + i) as char);
+                p.set_word(Lang::En, &word, 5000 - i as i64, false, true);
                 p.everyday[1].insert(word);
             }
-            p.model.vote("testl","",10,true);
-            assert_eq!(p.get_prefix_matches("test",&[],3,false)[0],"testl");
+            p.model.vote("testl", "", 10, true);
+            assert_eq!(p.get_prefix_matches("test", &[], 3, false)[0], "testl");
             assert_eq!(p.get_prefix_matches("hlelo", &[], 1, false), vec!["hello"]);
-            assert_eq!(p.predict_next(&["привіт".into(), BOS.into()], 3), Vec::<String>::new());
+            assert_eq!(
+                p.predict_next(&["привіт".into(), BOS.into()], 3),
+                Vec::<String>::new()
+            );
         }
-        let backups=dir.join("hvk_context_memory.backups");
-        let copy=fs::read_dir(&backups).unwrap().next().unwrap().unwrap().path();
-        let snapshot=Connection::open(&copy).unwrap();
-        let count:i64=snapshot.query_row("SELECT count(*) FROM user_words",[],|r|r.get(0)).unwrap();
-        assert!(count>0);drop(snapshot);fs::remove_file(copy).unwrap();fs::remove_dir(backups).unwrap();
+        let backups = dir.join("hvk_context_memory.backups");
+        let copy = fs::read_dir(&backups)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let snapshot = Connection::open(&copy).unwrap();
+        let count: i64 = snapshot
+            .query_row("SELECT count(*) FROM user_words", [], |r| r.get(0))
+            .unwrap();
+        assert!(count > 0);
+        drop(snapshot);
+        fs::remove_file(copy).unwrap();
+        fs::remove_dir(backups).unwrap();
         for name in ["test.dic", "hvk_context_memory.db"] {
             fs::remove_file(dir.join(name)).unwrap();
         }
@@ -980,13 +1192,21 @@ mod tests {
 }
 
 #[test]
-fn pending_replay(){
-    let path=std::env::temp_dir().join(format!("hvk-replay-{}.db",std::process::id()));
-    let p=Connection::open(path.with_extension("pending.db")).unwrap();
+fn pending_replay() {
+    let path = std::env::temp_dir().join(format!("hvk-replay-{}.db", std::process::id()));
+    let p = Connection::open(path.with_extension("pending.db")).unwrap();
     init_schema(&p).unwrap();
-    p.execute("INSERT INTO user_words VALUES('hello',10)",[]).unwrap();drop(p);
-    let mut c=Connection::open_in_memory().unwrap();
+    p.execute("INSERT INTO user_words VALUES('hello',10)", [])
+        .unwrap();
+    drop(p);
+    let mut c = Connection::open_in_memory().unwrap();
     init_schema(&c).unwrap();
-    recover(&mut c,&path).unwrap();recover(&mut c,&path).unwrap();
-    assert_eq!(c.query_row("SELECT SUM(freq) FROM user_words",[],|r|r.get::<_,i64>(0)).unwrap(),10);
+    recover(&mut c, &path).unwrap();
+    recover(&mut c, &path).unwrap();
+    assert_eq!(
+        c.query_row("SELECT SUM(freq) FROM user_words", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        10
+    );
 }
