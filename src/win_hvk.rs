@@ -283,7 +283,7 @@ pub fn replace_auto_space_with_punctuation(ch: char) -> bool {
         unicode_input(b' ' as u16, 0),
         unicode_input(b' ' as u16, KEYEVENTF_KEYUP),
     ];
-    unsafe { SendInput(events.len() as u32, events.as_ptr(), size_of::<INPUT>() as i32) == 6 }
+    unsafe { SendInput(6, events.as_ptr(), size_of::<INPUT>() as i32) == 6 }
 }
 
 pub fn send_enter() -> bool {
