@@ -26,3 +26,7 @@ whisper/
 HVK_Data/
 *.wav
 *.part
+
+ai_usage.json
+ai_usage.json.tmp
+llama-b13648/
