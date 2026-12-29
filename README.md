@@ -150,3 +150,8 @@ The local text model is optional: the settings button downloads the pinned offic
 
 Provider attempts, failures, successes, cooldowns and aggregate duration are tracked locally in `ai_usage.json` (no prompt or audio content). OpenRouter is capped at 50 attempts/day and 20/minute; Gemini and Groq have conservative application-side caps. Direct provider billing depends on the account and provider plan: these caps are not a guarantee of free billing. Use free-tier credentials and configure provider-side spending restrictions. Offline mode disables text and voice cloud requests. AI proofreading of dictation is opt-in, validates changes and falls back to local punctuation. No audio archive is retained.
 
+
+
+## Development and licensing
+
+CI checks rustfmt, Clippy, tests and release builds on Windows, including pull requests. Version tags matching v* publish a release after a successful build. Runtime archives verified by SHA-256 are extracted in Rust, without invoking PowerShell. The microphone streams bounded blocks to a background WAV writer; an overflow fails the recording rather than silently dropping audio. The application source is [MIT-licensed](LICENSE); bundled or downloaded third-party dictionaries, libraries, models and Hot Virtual Keyboard retain their own licenses.
