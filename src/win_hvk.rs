@@ -269,6 +269,23 @@ pub fn paste_text_instantly(text: &str, backspace_count: usize) -> bool {
     true
 }
 
+// The hook's sole edit must be ordered with the triggering keystroke.
+// Use a fixed six-event batch instead of allocation or a worker round-trip.
+pub fn replace_auto_space_with_punctuation(ch: char) -> bool {
+    if !matches!(ch, '.' | '!' | '?' | ',' | ';' | ':') {
+        return false;
+    }
+    let events = [
+        vk_input(VK_BACK, 0),
+        vk_input(VK_BACK, KEYEVENTF_KEYUP),
+        unicode_input(ch as u16, 0),
+        unicode_input(ch as u16, KEYEVENTF_KEYUP),
+        unicode_input(b' ' as u16, 0),
+        unicode_input(b' ' as u16, KEYEVENTF_KEYUP),
+    ];
+    unsafe { SendInput(events.len() as u32, events.as_ptr(), size_of::<INPUT>() as i32) == 6 }
+}
+
 pub fn send_enter() -> bool {
     let events = [vk_input(0x0d, 0), vk_input(0x0d, KEYEVENTF_KEYUP)];
     unsafe { SendInput(2, events.as_ptr(), size_of::<INPUT>() as i32) == 2 }
