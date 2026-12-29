@@ -547,8 +547,7 @@ impl WorkerState {
         }
         publish_suggestions(&self.shared, local.clone(), HashSet::new());
 
-        if local.len() < self.cfg.num_suggestions
-            && self.pred.as_ref().is_some_and(|p|p.confidence(&snapshot)<self.cfg.threshold)
+        if self.pred.as_ref().is_some_and(|p|p.confidence(&snapshot)<self.cfg.threshold)
             && self.cfg.learn_enabled
             && crate::router::TextRoute::from_config(&self.cfg).available()
         {

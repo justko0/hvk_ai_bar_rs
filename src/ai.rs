@@ -49,6 +49,9 @@ impl AiClient {
         page:u64,
         on_done: impl FnOnce(Vec<String>, HashSet<String>) + Send + 'static,
     ) {
+        let fallback=existing_local.clone();
+        let mut existing_local=existing_local;
+        if existing_local.len()>=num_suggestions {existing_local.truncate(num_suggestions.saturating_sub(1));}
         let needed = num_suggestions.saturating_sub(existing_local.len());
         let words: Vec<String> = recent_words.rsplit(|w| w == BOS).next().unwrap_or_default().to_vec();
         let start = words.len().saturating_sub(8);
@@ -127,6 +130,7 @@ impl AiClient {
                     break;
                 }
             }
+            for w in fallback {if merged.len()>=num_suggestions{break;}let key=w.split_whitespace().next().unwrap_or("").to_lowercase();if seen.insert(key){merged.push(w);}}
             if req_counter.load(Ordering::Acquire) == req_id {
                 if crate::overlay::cloud_target(target,page){on_done(merged, added);}
             }

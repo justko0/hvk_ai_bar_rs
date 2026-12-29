@@ -107,7 +107,7 @@ pub fn stats_summary() -> String {
 2. Groq (whisper-large-v3-turbo): {}/{} (залишилось {})\n\
 3. Cloudflare Workers AI: {}/{} нейронів (залишилось {})\n\
 4. Офлайн whisper.cpp: {} (використано сьогодні: {})\n\n\
-Пріоритет: Gemini → Groq → Cloudflare → Офлайн",
+Пріоритет визначається режимом AI Engine",
         s.gemini_used, GEMINI_DAILY_LIMIT, g_left,
         s.groq_used, GROQ_DAILY_LIMIT, q_left,
         s.cf_neurons_used, CF_DAILY_NEURONS, c_left,
@@ -365,8 +365,9 @@ fn transcribe_with_fallback(
 ) -> Result<String, String> {
     use crate::router::{self,Provider};
     let mut errors=Vec::new();let mut stats=load_stats();
+    let seconds=hound::WavReader::open(path).map(|w|((w.duration() as u64+15999)/16000).max(10)).unwrap_or(600);
     for p in router::voice_order(cfg.offline,cfg.cloud_first){
-        if !valid(){return Err("Змінився фокус. Запис скасовано".into())}
+        if !valid(){return Err("Змінився фокус. Запис не надіслано".into())}
         let enabled=match p{
             Provider::Local=>model_ready(&cfg.model),
             Provider::Gemini=>!cfg.gemini_api_key.trim().is_empty()&&stats.gemini_used<GEMINI_DAILY_LIMIT,
@@ -374,7 +375,7 @@ fn transcribe_with_fallback(
             Provider::Cloudflare=>!cfg.cf_account_id.trim().is_empty()&&!cfg.cf_api_token.trim().is_empty()&&stats.cf_neurons_used<CF_DAILY_NEURONS,
             _=>false
         };
-        if !enabled||!router::reserve(p){continue}
+        if !enabled||!router::reserve_audio(p,seconds){continue}
         let start=std::time::Instant::now();
         let result=match p{
             Provider::Local=>local(path,lang,&cfg.model,cfg.threads,valid),
@@ -414,10 +415,22 @@ fn local_punctuation(text:&str,lang:Lang)->String {
     out
 }
 fn safe_revision(original:&str,revision:&str)->bool{
-    let words=original.split_whitespace().count().max(1);let revised=revision.split_whitespace().count();
-    !revision.is_empty()&&!revision.contains("\x60\x60\x60")&&(revised*4>=words*3)&&(revised*4<=words*5)
-        && original.chars().filter(|c|c.is_ascii_digit()).eq(revision.chars().filter(|c|c.is_ascii_digit()))
+    if revision.is_empty()||revision.contains("\x60\x60\x60")||!original.chars().filter(|c|c.is_ascii_digit()).eq(revision.chars().filter(|c|c.is_ascii_digit())){return false}
+    fn words(s:&str)->Vec<String>{s.split_whitespace().map(|w|w.chars().filter(|c|c.is_alphanumeric()||matches!(*c,'\''|'’')).flat_map(char::to_lowercase).collect::<String>()).filter(|w|!w.is_empty()).collect()}
+    let a=words(original);let b=words(revision);
+    if a==b{return true}
+    if a.concat()==b.concat(){return true}
+    if a.len()!=b.len(){return false}
+    let neg=["не","ні","not","no","never","без"];
+    let mut changed=0usize;
+    for (x,y) in a.iter().zip(&b){if x==y{continue}if neg.contains(&x.as_str())||neg.contains(&y.as_str()){return false}
+        let u:Vec<char>=x.chars().collect();let v:Vec<char>=y.chars().collect();
+        if u.len()<3||v.len()<3||u.len().abs_diff(v.len())>1{return false}
+        let mut costs:Vec<usize>=(0..=v.len()).collect();for (i,c) in u.iter().enumerate(){let mut prev=costs[0];costs[0]=i+1;for (j,d) in v.iter().enumerate(){let old=costs[j+1];costs[j+1]=(costs[j]+1).min(old+1).min(prev+usize::from(c!=d));prev=old;}}if costs[v.len()]>2{return false}changed+=1;
+    }
+    changed<=((a.len()+3)/4).max(1)
 }
+
 fn polish_transcript(text:String,cfg:&VoiceConfig,lang:Lang,valid:&impl Fn()->bool)->String{
     let local=if cfg.smart_punct{local_punctuation(&text,lang)}else{text};
     if !cfg.polish||local.len()>16000||!valid(){return local;}
@@ -709,4 +722,4 @@ fn long_wav_roundtrip(){
 fn temporary_audio_removed_after_processing(){let p=std::env::temp_dir().join(format!("hvk-temp-test-{}.wav",std::process::id()));fs::write(&p,b"audio").unwrap();{let _a=TempAudio(Some(p.clone()));assert!(p.exists());}assert!(!p.exists());}
 
 #[test]
-fn voice_punctuation_and_revision(){assert_eq!(local_punctuation("привіт як справи",Lang::Uk),"Привіт, як справи?");assert_eq!(local_punctuation("hello , how are you",Lang::En),"Hello, how are you?");assert_eq!(local_punctuation("це тест , точно",Lang::Uk),"Це тест, точно.");assert!(safe_revision("Мені 20 років","Мені 20 років."));assert!(!safe_revision("Мені 20 років","Мені 29 років."));}
+fn voice_punctuation_and_revision(){assert_eq!(local_punctuation("привіт як справи",Lang::Uk),"Привіт, як справи?");assert_eq!(local_punctuation("hello , how are you",Lang::En),"Hello, how are you?");assert_eq!(local_punctuation("це тест , точно",Lang::Uk),"Це тест, точно.");assert!(safe_revision("Мені 20 років","Мені 20 років."));assert!(!safe_revision("Мені 20 років","Мені 29 років."));assert!(!safe_revision("я не хочу","я так хочу"));assert!(safe_revision("превіт як ти","Привіт, як ти?"));}

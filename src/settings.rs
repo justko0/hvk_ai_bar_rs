@@ -55,11 +55,13 @@ fn test(name:&str,key:&str,model:&str)->String{
 
 const WM_OFFLINE_INSTALLED:u32=WM_APP+51;
 const WM_TEXT_INSTALLED:u32=WM_APP+52;
+const WM_TEXT_FAILED:u32=WM_APP+53;
 unsafe fn set_mode(h:HWND,id:i32){for n in [84,85,86]{SetWindowLongPtrW(GetDlgItem(h,n),GWLP_USERDATA,(n==id) as isize);}SetWindowLongPtrW(GetDlgItem(h,32),GWLP_USERDATA,(id==85) as isize);refresh(h);}
 unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
     match msg{
         WM_OFFLINE_INSTALLED=>{let tier=["tiny","base","small","medium"].get(w).copied().unwrap_or("base");SetWindowTextW(GetDlgItem(h,28),wide(tier).as_ptr());set_mode(h,85);return 0;}
         WM_TEXT_INSTALLED=>{SetWindowLongPtrW(GetDlgItem(h,38),GWLP_USERDATA,1);SetWindowTextW(GetDlgItem(h,87),wide("Локальна модель готова ✓").as_ptr());refresh(h);return 0;}
+        WM_TEXT_FAILED=>{SetWindowTextW(GetDlgItem(h,87),wide("Встановити локальний AI").as_ptr());refresh(h);return 0;}
         WM_PAINT=>{paint(h);return 0}
         WM_ERASEBKGND=>return 1,
         WM_DRAWITEM=>{if l!=0{draw(h,l);}return 1}
@@ -99,7 +101,7 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
             if MessageBoxW(h,wide("Завантажити офіційний llama.cpp та Qwen 0.5B (~500 МБ)? Модель працює локально; якість української потребує перевірки.").as_ptr(),wide("Локальний AI").as_ptr(),MB_YESNO|MB_DEFBUTTON2)!=IDYES{sh.dl_busy.store(false,Ordering::Release);return 0;}
             let bg=sh.clone();SetWindowTextW(GetDlgItem(h,87),wide("Завантаження… · скасувати").as_ptr());refresh(h);thread::spawn(move||{
                 let result=crate::local_ai::install(|msg|set_status(&bg,Some(msg.into()),60)).and_then(|_|{let mut cfg=bg.cfg.lock().unwrap_or_else(|e|e.into_inner()).clone();cfg.local_ai=true;config::save_config(&cfg).map_err(|e|e.to_string())?;let _=bg.tx.send(InputEvent::Apply(cfg));Ok(())});
-                bg.dl_busy.store(false,Ordering::Release);match result{Ok(())=>{if IsWindow(h)!=0{PostMessageW(h,WM_TEXT_INSTALLED,0,0);}note(0,"Локальний AI встановлено й увімкнено.");},Err(e)=>{if IsWindow(h)!=0{SetWindowTextW(GetDlgItem(h,87),wide("Встановити локальний AI").as_ptr());}note(0,&e);}}
+                bg.dl_busy.store(false,Ordering::Release);match result{Ok(())=>{if IsWindow(h)!=0{PostMessageW(h,WM_TEXT_INSTALLED,0,0);}note(0,"Локальний AI встановлено й увімкнено.");},Err(e)=>{if IsWindow(h)!=0{PostMessageW(h,WM_TEXT_FAILED,0,0);}note(0,&e);}}
             });return 0;
         }
         if (31..=38).contains(&id){
@@ -416,6 +418,9 @@ fn native_dialog_roundtrip(){
         let c=values(h,Config::default()).unwrap();
         assert_eq!(c.min_prefix,2);
         assert!(c.learn_enabled && c.corrections && !c.offline);
+        SendMessageW(h,WM_COMMAND,85,0);assert!(values(h,Config::default()).unwrap().offline);
+        SendMessageW(h,WM_COMMAND,86,0);let mode=values(h,Config::default()).unwrap();assert!(mode.cloud_first&&!mode.offline);
+        SendMessageW(h,WM_COMMAND,84,0);
         SetWindowTextW(GetDlgItem(h,15),wide("4").as_ptr());
         assert!(values(h,c).is_err());
         DestroyWindow(h);

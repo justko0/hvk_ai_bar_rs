@@ -33,8 +33,8 @@ pub fn install(progress:impl Fn(&str))->Result<(),String>{
 }
 pub fn complete(system:&str,prompt:&str,tokens:usize,valid:&impl Fn()->bool)->Result<String,String>{
     if !ready()||!valid(){return Err("Local AI unavailable".into())}
-    let text=format!("{system}\n\n{prompt}");
-    let mut child=Command::new(cli()).current_dir(dir()).creation_flags(0x08000000).arg("-m").arg(dir().join(MODEL)).args(["-p",&text,"--single-turn","--no-display-prompt","--simple-io","-n",&tokens.min(256).to_string(),"-c","2048","-t","2","--temp","0.0","-ngl","0"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e|e.to_string())?;
+    let text=prompt;
+    let mut child=Command::new(cli()).current_dir(dir()).creation_flags(0x08000000).arg("-m").arg(dir().join(MODEL)).args(["-sys",system,"-p",text,"--single-turn","--no-display-prompt","--simple-io","--color","off","--no-show-timings","-n",&tokens.min(256).to_string(),"-c","2048","-t","2","--temp","0.0","-ngl","0"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e|e.to_string())?;
     let mut stdout=child.stdout.take().ok_or_else(||"Missing stdout".to_string())?;let reader=std::thread::spawn(move||{let mut out=Vec::new();let _=stdout.by_ref().take(65536).read_to_end(&mut out);out});
     let start=Instant::now();
     loop{if !valid()||start.elapsed()>Duration::from_secs(8){let _=child.kill();let _=child.wait();let _=reader.join();return Err("Local AI timeout".into())}match child.try_wait(){Ok(Some(status))=>{let out=reader.join().unwrap_or_default();if !status.success(){return Err("Local AI failed".into())}return String::from_utf8(out).map(|s|s.trim().to_owned()).map_err(|e|e.to_string())},Ok(None)=>std::thread::sleep(Duration::from_millis(40)),Err(e)=>{let _=child.kill();let _=child.wait();return Err(e.to_string())}}}

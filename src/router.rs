@@ -12,19 +12,22 @@ impl Provider {
 fn now()->u64{SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()}
 static STATE:OnceLock<Mutex<Value>>=OnceLock::new();
 fn state()->&'static Mutex<Value>{STATE.get_or_init(||Mutex::new(fs::read_to_string(crate::config::base_dir().join("ai_usage.json")).ok().and_then(|s|serde_json::from_str(&s).ok()).filter(|v: &Value|v.is_object()).unwrap_or_else(||json!({}))))}
-fn save(v:&Value){let _=fs::write(crate::config::base_dir().join("ai_usage.json"),v.to_string());}
+fn save(v:&Value)->bool{let path=crate::config::base_dir().join("ai_usage.json");let tmp=path.with_extension("json.tmp");fs::write(&tmp,v.to_string()).and_then(|_|fs::rename(&tmp,&path)).is_ok()}
 fn number(v:&Value,k:&str)->u64{v[k].as_u64().unwrap_or(0)}
-fn reset(v:&mut Value,t:u64){if number(v,"day")!=t/86400{*v=json!({"day":t/86400,"providers":{}})}}
+fn reset(v:&mut Value,t:u64){if number(v,"day")!=t/86400||!v["providers"].is_object(){*v=json!({"day":t/86400,"providers":{}})}}
 static MINUTES:OnceLock<Mutex<HashMap<&'static str,Vec<u64>>>>=OnceLock::new();
-pub fn reserve(p:Provider)->bool{
+pub fn reserve(p:Provider)->bool{reserve_audio(p,0)}
+pub fn reserve_audio(p:Provider,seconds:u64)->bool{
     let t=now();let mut s=state().lock().unwrap_or_else(|e|e.into_inner());reset(&mut s,t);
     let item=&mut s["providers"][p.name()];
     if !item.is_object(){*item=json!({});}
     if number(item,"attempts")>=p.cap()||number(item,"pause_until")>t{return false}
     if p==Provider::Local {let n=number(item,"attempts");item["attempts"]=json!(n.saturating_add(1));save(&s);return true} let mut times=MINUTES.get_or_init(||Mutex::new(HashMap::new())).lock().unwrap_or_else(|e|e.into_inner());
     let list=times.entry(p.name()).or_default();list.retain(|x|t.saturating_sub(*x)<60);
-    if list.len() as u64>=p.rpm(){return false}list.push(t);
-    let n=number(item,"attempts");item["attempts"]=json!(n.saturating_add(1));save(&s);true
+    if list.len() as u64>=p.rpm(){return false}
+    if p==Provider::Groq && seconds>0{let today=number(item,"audio_seconds");let mut history=item["audio_hour"].as_array().cloned().unwrap_or_default();history.retain(|a|t.saturating_sub(a[0].as_u64().unwrap_or(0))<3600);let recent=history.iter().map(|a|a[1].as_u64().unwrap_or(0)).sum::<u64>();if today.saturating_add(seconds)>7200||recent.saturating_add(seconds)>1800{return false}history.push(json!([t,seconds]));item["audio_seconds"]=json!(today+seconds);item["audio_hour"]=json!(history);}
+    list.push(t);
+    let n=number(item,"attempts");item["attempts"]=json!(n.saturating_add(1));save(&s)
 }
 pub fn record(p:Provider,elapsed:Duration,ok:bool,code:u16){
     let t=now();let mut s=state().lock().unwrap_or_else(|e|e.into_inner());reset(&mut s,t);
@@ -38,7 +41,7 @@ pub fn summary()->String{
     let mut s=state().lock().unwrap_or_else(|e|e.into_inner());reset(&mut s,now());
     [Provider::Local,Provider::Gemini,Provider::OpenRouter,Provider::Groq,Provider::Cloudflare].iter().map(|p|{
         let i=&s["providers"][p.name()];let n=number(i,"attempts");let cap=if *p==Provider::Local{"∞".into()}else{p.cap().to_string()};
-        format!("{}: {n}/{cap} · OK {} · errors {} · {} ms",p.name(),number(i,"success"),number(i,"errors"),number(i,"ms")/n.max(1))
+        format!("{}: {n}/{cap} · OK {} · errors {} · {} ms{}",p.name(),number(i,"success"),number(i,"errors"),number(i,"ms")/n.max(1),if *p==Provider::Groq{format!(" · {} / 7200 s",number(i,"audio_seconds"))}else{String::new()})
     }).collect::<Vec<_>>().join("\n")
 }
 #[derive(Clone)]
