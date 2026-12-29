@@ -3,7 +3,13 @@ name: Build HVK AI Bar (Rust)
 on:
   push:
     branches: ["main", "master"]
+    tags: ["v*"]
+  pull_request:
+    branches: ["main", "master"]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build-windows:
@@ -11,12 +17,56 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build release exe
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      # One-time bootstrap: produce the actual lockfile and formatted sources
+      # until they are committed. Afterward all checks use the committed files.
+      - name: Bootstrap lockfile and formatting
+        if: hashFiles('Cargo.lock') == ''
         run: |
-          cargo test --release
+          cargo generate-lockfile
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          cargo build --release
+          cargo fmt --all
+      - name: Save bootstrap source and lockfile
+        if: hashFiles('Cargo.lock') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-source-and-lock
+          path: |
+            src
+            Cargo.lock
+          if-no-files-found: error
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --locked --all-targets
+      - name: Test and build release exe
+        run: |
+          cargo test --locked --release
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          cargo build --locked --release
       - uses: actions/upload-artifact@v4
         with:
           name: hvk_ai_bar-windows-x64
           path: target/release/hvk_ai_bar.exe
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-windows
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: hvk_ai_bar-windows-x64
+          path: package
+      - name: Package and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          Compress-Archive -Path package/hvk_ai_bar.exe -DestinationPath hvk_ai_bar-windows-x64.zip
+          gh release create "$env:TAG" hvk_ai_bar-windows-x64.zip --repo "$env:GITHUB_REPOSITORY" --verify-tag --generate-notes --title "$env:TAG"
