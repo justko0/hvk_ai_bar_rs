@@ -28,7 +28,18 @@ fn show_error(msg: &str) {
     }
 }
 
+// A named kernel object exists for the lifetime of the process, including startup.
+#[link(name="kernel32")]
+extern "system" { fn CreateMutexW(attributes:*const core::ffi::c_void,owner:i32,name:*const u16)->isize; }
+struct Instance(isize);
+impl Drop for Instance { fn drop(&mut self){unsafe{windows_sys::Win32::Foundation::CloseHandle(self.0);}} }
 fn main() {
+    let name=win_hvk::wide("Local\\HVK_AI_Bar_Single_Instance_v1");
+    let mutex=unsafe{CreateMutexW(std::ptr::null(),0,name.as_ptr())};
+    let err=unsafe{windows_sys::Win32::Foundation::GetLastError()};
+    if mutex==0{show_error("Не вдалося запустити захист від повторного запуску");return;}
+    let _instance=Instance(mutex);
+    if err==183{return;}
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }

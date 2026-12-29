@@ -2,7 +2,7 @@ use super::{field,checked,wide};
 use super::super::{BTN_HOVER,TEXT_COLOR,PAUSE_COLOR,AI_COLOR};
 use crate::voice;
 use windows_sys::Win32::{Foundation::*,Graphics::Gdi::*,UI::WindowsAndMessaging::*};
-use std::cell::Cell;
+use std::{cell::{Cell,RefCell},collections::HashMap,time::{Duration,Instant}};
 
 pub const W:i32=880;
 pub const H:i32=640;
@@ -38,6 +38,10 @@ thread_local!{
     pub static TASK:Cell<u32>=const{Cell::new(0)};
     pub static PAUSED:Cell<bool>=const{Cell::new(false)};
     pub static DIRTY:Cell<bool>=const{Cell::new(false)};
+    static FONTS:RefCell<HashMap<(i32,u8,u32),isize>>=RefCell::new(HashMap::new());
+    static BRUSHES:RefCell<HashMap<u32,isize>>=RefCell::new(HashMap::new());
+    static PENS:RefCell<HashMap<u32,isize>>=RefCell::new(HashMap::new());
+    static MODEL_STATUS:RefCell<Option<(String,bool,Instant)>>=const{RefCell::new(None)};
 }
 
 pub fn px(n:i32)->i32{(n as f32*SCALE.get()).round() as i32}
@@ -45,6 +49,29 @@ pub fn rect(x:i32,y:i32,w:i32,h:i32)->RECT{RECT{left:px(x),top:px(y),right:px(x+
 pub unsafe fn font(size:i32,bold:bool,icon:bool)->isize{
     CreateFontW(-((size as f32*SCALE.get()*1.10).round() as i32).max(9),0,0,0,if bold{600}else{400},0,0,0,1,0,0,5,0,
         wide(if icon{"Segoe MDL2 Assets"}else{"Segoe UI"}).as_ptr())
+}
+unsafe fn cached<K:std::hash::Hash+Eq>(m:&RefCell<HashMap<K,isize>>,k:K,make:impl FnOnce()->isize)->isize{
+    let mut m=m.borrow_mut();if let Some(&h)=m.get(&k){return h;}
+    if m.len()>=64{for (_,h) in m.drain(){DeleteObject(h);}}
+    let h=make();if h!=0{m.insert(k,h);}h
+}
+pub unsafe fn clear_paint_cache(){
+    FONTS.with(|m|for (_,h) in m.borrow_mut().drain(){DeleteObject(h);});
+    BRUSHES.with(|m|for (_,h) in m.borrow_mut().drain(){DeleteObject(h);});
+    PENS.with(|m|for (_,h) in m.borrow_mut().drain(){DeleteObject(h);});
+    MODEL_STATUS.with(|s|*s.borrow_mut()=None);
+}
+pub unsafe fn refresh_model_status(h:HWND){
+    if PAGE.get()!=6{return}
+    let tier=field(h,28);
+    let changed=MODEL_STATUS.with(|s|{
+        let mut s=s.borrow_mut();
+        if s.as_ref().is_some_and(|(k,_,t)|k==&tier&&t.elapsed()<Duration::from_secs(1)){return false;}
+        let ready=voice::model_ready(&tier);
+        let changed=s.as_ref().map(|(k,v,_)|k!=&tier||*v!=ready).unwrap_or(true);
+        *s=Some((tier,ready,Instant::now()));changed
+    });
+    if changed{InvalidateRect(h,std::ptr::null(),0);}
 }
 fn bgr(col:u32)->u32{col.swap_bytes()>>8}
 unsafe fn accent(h:HWND)->u32{
@@ -54,24 +81,24 @@ unsafe fn accent(h:HWND)->u32{
 }
 fn luminosity(c:u32)->u32{((c&255)*3+((c>>8)&255)*6+((c>>16)&255))/10}
 unsafe fn fill(dc:HDC,r:RECT,c:u32){
-    let brush=CreateSolidBrush(c);
-    FillRect(dc,&r,brush);DeleteObject(brush);
+    let brush=BRUSHES.with(|m|cached(m,c,||CreateSolidBrush(c)));
+    FillRect(dc,&r,brush);
 }
 unsafe fn rounded(dc:HDC,r:RECT,c:u32,edge:u32,rad:i32){
-    let pen=CreatePen(PS_SOLID,1,edge);
-    let brush=CreateSolidBrush(c);
+    let pen=PENS.with(|m|cached(m,edge,||CreatePen(PS_SOLID,1,edge)));
+    let brush=BRUSHES.with(|m|cached(m,c,||CreateSolidBrush(c)));
     let p=SelectObject(dc,pen);let b=SelectObject(dc,brush);
     RoundRect(dc,r.left,r.top,r.right,r.bottom,px(rad*2),px(rad*2));
     SelectObject(dc,p);SelectObject(dc,b);
-    DeleteObject(pen);DeleteObject(brush);
+    // Cached handles are retained until the dialog closes.
 }
 unsafe fn label(dc:HDC,mut r:RECT,s:&str,c:u32,size:i32,weight:u8,center:bool){
-    let f=font(size,weight==1,weight==2);
+    let f=FONTS.with(|m|cached(m,(size,weight,SCALE.get().to_bits()),||font(size,weight==1,weight==2)));
     let old=SelectObject(dc,f);
     SetBkMode(dc,1);SetTextColor(dc,c);
     let mut t=wide(s);
     DrawTextW(dc,t.as_mut_ptr(),-1,&mut r,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX|if center{DT_CENTER}else{0});
-    SelectObject(dc,old);DeleteObject(f);
+    SelectObject(dc,old);
 }
 
 pub const LEFT:i32=228;
@@ -188,7 +215,7 @@ unsafe fn body(h:HWND,d:HDC){
                 rounded(d,rect(x,top+9,w,34),DARK,if focus{a}else{EDGE},7);
             }
         }
-        if page==6{rounded(d,rect(LEFT,y(6),WIDTH,52),CARD_BG,CARD_EDGE,10);label(d,rect(LEFT+16,y(6),WIDTH-32,52),"Аудіо тимчасове · автоматичне видалення",SUB,14,0,false);let tier=field(h,28);let size=match tier.as_str(){"tiny"=>"31 МБ","small"=>"488 МБ","medium"=>"539 МБ",_=>"60 МБ"};let ready=voice::model_ready(&tier);label(d,rect(LEFT+405,y(3)+9,108,34),&format!("{size} {}",if ready{"✓"}else{"↓"}),if ready{a}else{SUB},12,1,true);}
+        if page==6{rounded(d,rect(LEFT,y(6),WIDTH,52),CARD_BG,CARD_EDGE,10);label(d,rect(LEFT+16,y(6),WIDTH-32,52),"Аудіо тимчасове · автоматичне видалення",SUB,14,0,false);let tier=field(h,28);let size=match tier.as_str(){"tiny"=>"31 МБ","small"=>"488 МБ","medium"=>"539 МБ",_=>"60 МБ"};let ready=MODEL_STATUS.with(|s|s.borrow().as_ref().is_some_and(|(k,v,_)|k==&tier&&*v));label(d,rect(LEFT+405,y(3)+9,108,34),&format!("{size} {}",if ready{"✓"}else{"↓"}),if ready{a}else{SUB},12,1,true);}
         if page==1{
             let n=if field(h,15)=="5"{5}else{3};
             let height=field(h,16).parse::<i32>().unwrap_or(38).clamp(28,72);

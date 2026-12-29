@@ -306,14 +306,22 @@ struct AppShared {
     auto_space: AtomicBool,
     smart_punct: AtomicBool,
     mods_down: AtomicU8,
-    dl_busy: AtomicBool,
+    dl_busy: AtomicU8,
 }
 
 pub(crate) fn cloud_target(h:isize,page:u64)->bool{
     h!=0 && focus::current()==h && (page==0 || focus::page(h)==page)
         && SHARED.get().is_some_and(|sh|!sh.suspended.load(Ordering::Acquire))
-        && privacy::Guard::new().allowed() && focus::current()==h
+        && privacy::allowed() && focus::current()==h
 }
+const DL_IDLE:u8=0;
+const DL_DICT:u8=1;
+const DL_VOICE:u8=2;
+const DL_TEXT:u8=3;
+fn begin_download(state:&AtomicU8,kind:u8)->Result<(),u8>{state.compare_exchange(DL_IDLE,kind,Ordering::AcqRel,Ordering::Acquire).map(|_|())}
+fn end_download(state:&AtomicU8,kind:u8){let _=state.compare_exchange(kind,DL_IDLE,Ordering::AcqRel,Ordering::Acquire);}
+#[test] fn download_ownership(){let state=AtomicU8::new(DL_IDLE);assert_eq!(begin_download(&state,DL_VOICE),Ok(()));assert_eq!(begin_download(&state,DL_TEXT),Err(DL_VOICE));end_download(&state,DL_TEXT);assert_eq!(state.load(Ordering::Acquire),DL_VOICE);end_download(&state,DL_VOICE);assert_eq!(begin_download(&state,DL_DICT),Ok(()));}
+
 static SHARED: OnceLock<Arc<AppShared>> = OnceLock::new();
 
 struct GdiCache {
@@ -547,14 +555,15 @@ impl WorkerState {
         }
         publish_suggestions(&self.shared, local.clone(), HashSet::new());
 
-        if self.pred.as_ref().is_some_and(|p|p.confidence(&snapshot)<self.cfg.threshold)
+        let route=crate::router::TextRoute::from_config(&self.cfg);
+        if !snapshot.is_empty() && self.pred.as_ref().is_some_and(|p| {let c=p.confidence(&snapshot); c<self.cfg.threshold && (local.len()<self.cfg.num_suggestions || c<self.cfg.threshold/2)})
             && self.cfg.learn_enabled
-            && crate::router::TextRoute::from_config(&self.cfg).available()
+            && route.prediction_available()
         {
             let shared_cb = Arc::clone(&self.shared);
             let blocked=self.pred.as_ref().map(|p|p.model.blocked.clone()).unwrap_or_default();
             self.shared.ai.spawn_fetch(
-                crate::router::TextRoute::from_config(&self.cfg),
+                route,
                 snapshot,
                 local,
                 self.cfg.num_suggestions,
@@ -1220,6 +1229,7 @@ unsafe fn paint_bar(hwnd: HWND, sh: &Arc<AppShared>, local: &mut LocalUi) {
         )
     };
     let accent=sh.cfg.lock().map(|c|c.accent.swap_bytes()>>8).unwrap_or(ACCENT_COLOR);
+    let accent=if ((accent&255)*3+((accent>>8)&255)*6+((accent>>16)&255))/10<75{ACCENT_COLOR}else{accent};
     let layout = compute_layout(w, h, num_sugs, scale);
 
     // Мова
@@ -1233,7 +1243,7 @@ unsafe fn paint_bar(hwnd: HWND, sh: &Arc<AppShared>, local: &mut LocalUi) {
         let py = (3.0 * scale).round() as i32;
         let px = (4.0 * scale).round() as i32;
         let r = RECT {
-            left: layout.lang.right + px,
+            left: layout.close.right + px,
             top: py,
             right: layout.mic.left - px,
             bottom: h - py,
@@ -1325,7 +1335,7 @@ unsafe fn paint_bar(hwnd: HWND, sh: &Arc<AppShared>, local: &mut LocalUi) {
 }
 
 fn spawn_download_and_reload(sh: Arc<AppShared>) {
-    if sh.dl_busy.swap(true, Ordering::AcqRel) {
+    if begin_download(&sh.dl_busy,DL_DICT).is_err() {
         return;
     }
     set_status(&sh, Some("Завантаження словників...".into()), 60);
@@ -1368,7 +1378,7 @@ fn spawn_download_and_reload(sh: Arc<AppShared>) {
                 set_status(&sh, Some(format!("Помилка: {err}")), 8);
             }
         }
-        sh.dl_busy.store(false, Ordering::Release);
+        end_download(&sh.dl_busy,DL_DICT);
     });
 }
 
@@ -1426,7 +1436,7 @@ fn trigger_voice_stop(sh: &Arc<AppShared>) {
             && check.voice_target.load(Ordering::Acquire) == target
             && !check.suspended.load(Ordering::Acquire)
             && focus::allowed(target, &excluded)
-            && privacy::Guard::new().allowed()
+            && privacy::allowed()
             && focus::current() == target
     };
     sh.voice.stop_and_transcribe(voice_cfg, lang, valid, move |res| match res {
@@ -1436,7 +1446,7 @@ fn trigger_voice_stop(sh: &Arc<AppShared>) {
                 || target != sh_cb.voice_target.load(Ordering::Acquire)
                 || sh_cb.suspended.load(Ordering::Acquire)
                 || !focus::allowed(target, &exclude)
-                || !privacy::Guard::new().allowed()
+                || !privacy::allowed()
                 || target != focus::current()
             {
                 set_status(&sh_cb, Some("Вставлення скасовано — змінився фокус".into()), 4);
@@ -1463,7 +1473,7 @@ unsafe fn run_menu_command(hwnd:HWND,sh:&Arc<AppShared>,cmd:u32){
     let enabled=cfg.gemini_enabled;
     let autostart=config::is_autostart_enabled();
     if sh.suspended.load(Ordering::Acquire)&&cmd!=1103&&cmd!=1102{set_status(sh,Some("Спершу вимкни інкогніто".into()),3);return}
-    if sh.dl_busy.load(Ordering::Acquire)&&cmd!=1102&&cmd!=1103{set_status(sh,Some("Триває оновлення".into()),3);return}
+    if sh.dl_busy.load(Ordering::Acquire)!=DL_IDLE&&cmd!=1102&&cmd!=1103{set_status(sh,Some("Триває оновлення".into()),3);return}
     match cmd {
         1102=>{
             let status=sh.ai.status.lock().map(|s|s.clone()).unwrap_or_default();
@@ -1483,7 +1493,7 @@ unsafe fn run_menu_command(hwnd:HWND,sh:&Arc<AppShared>,cmd:u32){
         }
         1104=>{let _=Command::new("explorer.exe").arg("https://github.com/justko0/hvk_ai_bar_rs/actions").spawn();}
         1105=>{
-            if sh.dl_busy.swap(true, Ordering::AcqRel) {
+            if begin_download(&sh.dl_busy,DL_VOICE).is_err() {
                 set_status(sh, Some("Встановлення вже триває".into()), 3);
                 return;
             }
@@ -1495,7 +1505,7 @@ unsafe fn run_menu_command(hwnd:HWND,sh:&Arc<AppShared>,cmd:u32){
                 let res = voice::install_offline_whisper(&tier,move |msg| {
                     set_status(&cb_bg, Some(msg.to_string()), 60);
                 });
-                bg.dl_busy.store(false, Ordering::Release);
+                end_download(&bg.dl_busy,DL_VOICE);
                 match res {
                     Ok(()) => set_status(&bg, Some("Офлайн-голос встановлено".into()), 5),
                     Err(e) => set_status(&bg, Some(e), 8),
@@ -1836,7 +1846,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         });
                     let has_cloud = !voice_cfg.gemini_api_key.trim().is_empty()
                         || !voice_cfg.groq_api_key.trim().is_empty()
-                        || (!voice_cfg.cf_account_id.trim().is_empty()
+                        || (voice::valid_cf_account(&voice_cfg.cf_account_id)
                             && !voice_cfg.cf_api_token.trim().is_empty());
                     if !voice_cfg.offline && !has_cloud && !voice::is_offline_ready() {
                         set_status(
@@ -1848,7 +1858,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         trigger_voice_stop(sh);
                     } else {
                         let target=focus::current();
-                        if !focus::allowed(target,&exclude){set_status(sh,Some("Недоступно в цьому вікні".into()),3);return 0}
+                        if !focus::allowed(target,&exclude)||!privacy::allowed(){set_status(sh,Some("Недоступно в цьому вікні".into()),3);return 0}
                         let page=if focus::app(target).is_some_and(|n|focus::browser(&n)){focus::page(target)}else{0};
                         sh.voice_page.store(page,Ordering::Release);
                         sh.voice_target.store(target,Ordering::Release);
@@ -1945,7 +1955,7 @@ pub fn run(cfg: Config, pred: SwiftPredictor) -> Result<(), String> {
         auto_space: AtomicBool::new(false),
         smart_punct: AtomicBool::new(cfg.smart_punct),
         mods_down: AtomicU8::new(0),
-        dl_busy: AtomicBool::new(false),
+        dl_busy: AtomicU8::new(DL_IDLE),
     });
     let _ = SHARED.set(Arc::clone(&shared));
 

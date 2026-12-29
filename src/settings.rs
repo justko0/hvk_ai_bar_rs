@@ -1,4 +1,4 @@
-use super::{AppShared,InputEvent,SHARED,wide,set_status};
+use super::{AppShared,InputEvent,SHARED,wide,set_status,begin_download,end_download,DL_IDLE,DL_VOICE,DL_TEXT};
 use crate::config::{self,Config};
 use windows_sys::Win32::{Foundation::*,UI::WindowsAndMessaging::*,System::LibraryLoader::GetModuleHandleW};
 use std::{ptr,sync::{Arc,atomic::Ordering},thread};
@@ -15,6 +15,7 @@ unsafe fn values(h:HWND,mut c:Config)->Result<Config,&'static str>{
     c.gemini_api_key=field(h,11);c.groq_api_key=field(h,13);
     c.gemini_model=field(h,12);c.groq_model=field(h,14);
     c.cf_account_id=field(h,23);c.cf_api_token=field(h,24);
+    if !c.cf_account_id.is_empty() && !crate::voice::valid_cf_account(&c.cf_account_id){return Err("Cloudflare Account ID: 32 шістнадцяткові символи")}
     if !model(&c.gemini_model)||!model(&c.groq_model){return Err("Перевір назви моделей")}
     let num=|id,lo,hi|field(h,id).parse::<usize>().ok().filter(|v|*v>=lo&&*v<=hi).ok_or("Число поза вказаними межами");
     c.num_suggestions=num(15,3,5)?;
@@ -70,7 +71,7 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
             SetBkColor(w as isize,0x121214);
             return BRUSH.get()
         }
-        WM_TIMER=>{hover(h);if PAGE.get()==6{if let Some(sh)=SHARED.get(){if sh.dl_busy.load(Ordering::Acquire){let msg=sh.ui.lock().ok().and_then(|u|u.status.as_ref().map(|(s,_)|s.clone())).unwrap_or_default();let b=GetDlgItem(h,1105);if field(h,1105)!=msg{SetWindowTextW(b,wide(&msg).as_ptr());InvalidateRect(b,ptr::null(),0);}}else if field(h,1105)!="Встановити й увімкнути"{let b=GetDlgItem(h,1105);SetWindowTextW(b,wide("Встановити й увімкнути").as_ptr());InvalidateRect(b,ptr::null(),0);}}}return 0}
+        WM_TIMER=>{hover(h);skin::refresh_model_status(h);if PAGE.get()==6{if let Some(sh)=SHARED.get(){if sh.dl_busy.load(Ordering::Acquire)==DL_VOICE{let msg=sh.ui.lock().ok().and_then(|u|u.status.as_ref().map(|(s,_)|s.clone())).unwrap_or_default();let b=GetDlgItem(h,1105);if field(h,1105)!=msg{SetWindowTextW(b,wide(&msg).as_ptr());InvalidateRect(b,ptr::null(),0);}}else if field(h,1105)!="Встановити й увімкнути"{let b=GetDlgItem(h,1105);SetWindowTextW(b,wide("Встановити й увімкнути").as_ptr());InvalidateRect(b,ptr::null(),0);}}}return 0}
         WM_LBUTTONDOWN if ((l>>16)&65535)<px(80) as isize=>{
             SendMessageW(h,WM_NCLBUTTONDOWN,2,0);return 0
         }
@@ -78,6 +79,7 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
             KillTimer(h,1);PostQuitMessage(0);return 0
         }
         WM_NCDESTROY=>{
+            skin::clear_paint_cache();
             for obj in [EDIT_FONT.replace(0),BRUSH.replace(0)]{
                 if obj!=0{DeleteObject(obj);}
             }
@@ -97,11 +99,11 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
         if id==88{note(h,&crate::router::summary());return 0;}
         if id==87{
             let Some(sh)=SHARED.get() else{return 0};
-            if sh.dl_busy.swap(true,Ordering::AcqRel){crate::local_ai::cancel();return 0;}
-            if MessageBoxW(h,wide("Завантажити офіційний llama.cpp та Qwen 0.5B (~500 МБ)? Модель працює локально; якість української потребує перевірки.").as_ptr(),wide("Локальний AI").as_ptr(),MB_YESNO|MB_DEFBUTTON2)!=IDYES{sh.dl_busy.store(false,Ordering::Release);return 0;}
+            if let Err(active)=begin_download(&sh.dl_busy,DL_TEXT){if active==DL_TEXT{crate::local_ai::cancel();}else{note(h,"Спочатку заверши інше завантаження.");}return 0;}
+            if MessageBoxW(h,wide("Завантажити офіційний llama.cpp та Qwen 0.5B (~500 МБ)? Модель працює локально; якість української потребує перевірки.").as_ptr(),wide("Локальний AI").as_ptr(),MB_YESNO|MB_DEFBUTTON2)!=IDYES{end_download(&sh.dl_busy,DL_TEXT);return 0;}
             let bg=sh.clone();SetWindowTextW(GetDlgItem(h,87),wide("Завантаження… · скасувати").as_ptr());refresh(h);thread::spawn(move||{
                 let result=crate::local_ai::install(|msg|set_status(&bg,Some(msg.into()),60)).and_then(|_|{let mut cfg=bg.cfg.lock().unwrap_or_else(|e|e.into_inner()).clone();cfg.local_ai=true;config::save_config(&cfg).map_err(|e|e.to_string())?;let _=bg.tx.send(InputEvent::Apply(cfg));Ok(())});
-                bg.dl_busy.store(false,Ordering::Release);match result{Ok(())=>{if IsWindow(h)!=0{PostMessageW(h,WM_TEXT_INSTALLED,0,0);}note(0,"Локальний AI встановлено й увімкнено.");},Err(e)=>{if IsWindow(h)!=0{PostMessageW(h,WM_TEXT_FAILED,0,0);}note(0,&e);}}
+                end_download(&bg.dl_busy,DL_TEXT);match result{Ok(())=>{if IsWindow(h)!=0{PostMessageW(h,WM_TEXT_INSTALLED,0,0);}note(0,"Локальний AI встановлено й увімкнено.");},Err(e)=>{if IsWindow(h)!=0{PostMessageW(h,WM_TEXT_FAILED,0,0);}note(0,&e);}}
             });return 0;
         }
         if (31..=38).contains(&id){
@@ -132,12 +134,12 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
         if (80..=83).contains(&id){let tier=["tiny","base","small","medium"][(id-80) as usize];SetWindowTextW(GetDlgItem(h,28),wide(tier).as_ptr());DIRTY.set(true);refresh(h);return 0;}
         if id==1105{
             let Some(sh)=SHARED.get() else{return 0};
-            if sh.dl_busy.swap(true,Ordering::AcqRel){crate::voice::cancel_download();set_status(sh,Some("Скасування завантаження…".into()),60);return 0;}
-            let tier=field(h,28).to_lowercase();if !["tiny","base","small","medium"].contains(&tier.as_str()){sh.dl_busy.store(false,Ordering::Release);note(h,"Вибери модель");return 0;}
+            if let Err(active)=begin_download(&sh.dl_busy,DL_VOICE){if active==DL_VOICE{crate::voice::cancel_download();set_status(sh,Some("Скасування завантаження…".into()),60);}else{note(h,"Спочатку заверши інше завантаження.");}return 0;}
+            let tier=field(h,28).to_lowercase();if !["tiny","base","small","medium"].contains(&tier.as_str()){end_download(&sh.dl_busy,DL_VOICE);note(h,"Вибери модель");return 0;}
             let bg=sh.clone();thread::spawn(move||{
                 let result=crate::voice::install_offline_whisper(&tier,|msg|set_status(&bg,Some(msg.to_string()),60));
                 let result=result.and_then(|_|{let mut cfg=bg.cfg.lock().unwrap_or_else(|e|e.into_inner()).clone();cfg.voice_model=tier.clone();cfg.offline=true;config::save_config(&cfg).map_err(|e|format!("Модель готова, але не вдалося зберегти параметри: {e}"))?;let _=bg.tx.send(InputEvent::Apply(cfg));Ok(())});
-                bg.dl_busy.store(false,Ordering::Release);match result{Ok(())=>{let index=["tiny","base","small","medium"].iter().position(|v|*v==tier.as_str()).unwrap_or(1);if IsWindow(h)!=0{PostMessageW(h,WM_OFFLINE_INSTALLED,index,0);}note(0,"Готово! Офлайн-голос увімкнено. Gemini та API-ключі збережено.");set_status(&bg,Some("Офлайн-модель готова".into()),5);},Err(e)=>note(0,&e)}
+                end_download(&bg.dl_busy,DL_VOICE);match result{Ok(())=>{let index=["tiny","base","small","medium"].iter().position(|v|*v==tier.as_str()).unwrap_or(1);if IsWindow(h)!=0{PostMessageW(h,WM_OFFLINE_INSTALLED,index,0);}note(0,"Готово! Офлайн-голос увімкнено. Gemini та API-ключі збережено.");set_status(&bg,Some("Офлайн-модель готова".into()),5);},Err(e)=>note(0,&e)}
             });return 0;
         }
         if id>=1000{
@@ -360,7 +362,7 @@ unsafe fn build_window(c:Config)->HWND{
 }
 
 pub fn open(sh:Arc<AppShared>){
-    if sh.voice.is_busy()||sh.voice.is_recording()||sh.dl_busy.load(Ordering::Acquire){set_status(&sh,Some("Заверш поточну операцію".into()),3);return}
+    if sh.voice.is_busy()||sh.voice.is_recording()||sh.dl_busy.load(Ordering::Acquire)!=DL_IDLE{set_status(&sh,Some("Заверш поточну операцію".into()),3);return}
     if sh.editing.swap(true,Ordering::AcqRel){return}
     let paused=sh.suspended.swap(true,Ordering::AcqRel);
     sh.ai_req_id.fetch_add(1,Ordering::AcqRel);

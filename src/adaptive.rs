@@ -47,7 +47,7 @@ impl Model {
     pub fn decay(&self,w:&str)->f64{
         self.data.get(w).map(|(_,d)| 0.5_f64.powf((self.today-*d).max(0) as f64/45.0)).unwrap_or(1.0)
     }
-    pub fn touch(&mut self,w:&str){self.today=day(); self.put(w.to_owned(),self.value(w)*self.decay(w));}
+    pub fn touch(&mut self,w:&str){self.today=day(); if self.value(w)!=0.0 { self.put(w.to_owned(),self.value(w)*self.decay(w)); }}
     // Small local neural ranker: fixed nonlinear hidden layer, online logistic output.
     fn hidden(&self,w:&str,prev:&str,rank:usize)->[f64;4] {
         let u=self.value(w)*self.decay(w);

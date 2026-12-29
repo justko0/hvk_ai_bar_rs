@@ -37,42 +37,9 @@ fn current_utc_day() -> u64 {
         / 86_400
 }
 
-fn stats_path() -> PathBuf {
-    base_dir().join("voice_stats.json")
-}
-
 pub fn load_stats() -> VoiceStats {
-    let today = current_utc_day();
-    let Ok(raw) = fs::read_to_string(stats_path()) else {
-        return VoiceStats { day_utc: today, ..Default::default() };
-    };
-    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
-        return VoiceStats { day_utc: today, ..Default::default() };
-    };
-    let saved_day = v.get("day_utc").and_then(Value::as_u64).unwrap_or(0);
-    if saved_day != today {
-        return VoiceStats { day_utc: today, ..Default::default() };
-    }
-    VoiceStats {
-        day_utc: today,
-        gemini_used: v.get("gemini_used").and_then(Value::as_u64).unwrap_or(0) as u32,
-        groq_used: v.get("groq_used").and_then(Value::as_u64).unwrap_or(0) as u32,
-        cf_neurons_used: v.get("cf_neurons_used").and_then(Value::as_u64).unwrap_or(0) as u32,
-        offline_used: v.get("offline_used").and_then(Value::as_u64).unwrap_or(0) as u32,
-    }
-}
-
-fn save_stats(s: &VoiceStats) {
-    let payload = json!({
-        "day_utc": s.day_utc,
-        "gemini_used": s.gemini_used,
-        "groq_used": s.groq_used,
-        "cf_neurons_used": s.cf_neurons_used,
-        "offline_used": s.offline_used,
-    });
-    if let Ok(text) = serde_json::to_string_pretty(&payload) {
-        let tmp=stats_path().with_extension("tmp");if fs::write(&tmp,text).is_ok(){let _=fs::rename(tmp,stats_path());}
-    }
+    let [gemini,groq,cf,local]=crate::router::voice_usage();
+    VoiceStats{day_utc:current_utc_day(),gemini_used:gemini.min(u32::MAX as u64) as u32,groq_used:groq.min(u32::MAX as u64) as u32,cf_neurons_used:cf.min(u32::MAX as u64) as u32,offline_used:local.min(u32::MAX as u64) as u32}
 }
 
 pub fn model_name(tier:&str)->(&'static str,&'static str) { match tier {
@@ -81,6 +48,7 @@ pub fn model_name(tier:&str)->(&'static str,&'static str) { match tier {
     "medium"=>("ggml-medium-q5_0.bin","19fea4b380c3a618ec4723c3eef2eb785ffba0d0538cf43f8f235e7b3b34220f"),
     _=>("ggml-base-q5_1.bin","422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898"),
 } }
+pub fn valid_cf_account(id:&str)->bool{let id=id.trim();id.len()==32 && id.bytes().all(|b|b.is_ascii_hexdigit())}
 pub fn model_ready(tier:&str)->bool{whisper_dir().ok().is_some_and(|root|root.join("whisper-cli.exe").is_file()&&(root.join(model_name(tier).0).is_file()||tier=="base"&&root.join("ggml-base.bin").is_file()))}
 static CANCEL_DOWNLOAD:AtomicBool=AtomicBool::new(false);
 pub fn cancel_download(){CANCEL_DOWNLOAD.store(true,Ordering::Release);}
@@ -364,30 +332,31 @@ fn transcribe_with_fallback(
     valid: &impl Fn() -> bool,
 ) -> Result<String, String> {
     use crate::router::{self,Provider};
-    let mut errors=Vec::new();let mut stats=load_stats();
+    let mut errors=Vec::new();
+    if cfg.offline && !model_ready(&cfg.model) && valid(){return Err("Встанови вибрану модель Whisper у Налаштування → Мікрофон".into());}
     let seconds=hound::WavReader::open(path).map(|w|((w.duration() as u64+15999)/16000).max(10)).unwrap_or(600);
     for p in router::voice_order(cfg.offline,cfg.cloud_first){
         if !valid(){return Err("Змінився фокус. Запис не надіслано".into())}
         let enabled=match p{
             Provider::Local=>model_ready(&cfg.model),
-            Provider::Gemini=>!cfg.gemini_api_key.trim().is_empty()&&stats.gemini_used<GEMINI_DAILY_LIMIT,
-            Provider::Groq=>!cfg.groq_api_key.trim().is_empty()&&stats.groq_used<GROQ_DAILY_LIMIT,
-            Provider::Cloudflare=>!cfg.cf_account_id.trim().is_empty()&&!cfg.cf_api_token.trim().is_empty()&&stats.cf_neurons_used<CF_DAILY_NEURONS,
+            Provider::Gemini=>!cfg.gemini_api_key.trim().is_empty(),
+            Provider::Groq=>!cfg.groq_api_key.trim().is_empty(),
+            Provider::Cloudflare=>valid_cf_account(&cfg.cf_account_id)&&!cfg.cf_api_token.trim().is_empty(),
             _=>false
         };
         if !enabled||!router::reserve_audio(p,seconds){continue}
         let start=std::time::Instant::now();
         let result=match p{
             Provider::Local=>local(path,lang,&cfg.model,cfg.threads,valid),
-            Provider::Gemini=>{stats.gemini_used+=1;save_stats(&stats);transcribe_gemini(path,&cfg.gemini_api_key,&cfg.gemini_model,lang)},
-            Provider::Groq=>{stats.groq_used+=1;save_stats(&stats);transcribe_groq(path,&cfg.groq_api_key,&cfg.groq_model,lang)},
-            Provider::Cloudflare=>transcribe_cloudflare(path,&cfg.cf_account_id,&cfg.cf_api_token,lang).map(|(t,n)|{stats.cf_neurons_used=stats.cf_neurons_used.saturating_add(n);save_stats(&stats);t}),
+            Provider::Gemini=>transcribe_gemini(path,&cfg.gemini_api_key,&cfg.gemini_model,lang),
+            Provider::Groq=>transcribe_groq(path,&cfg.groq_api_key,&cfg.groq_model,lang),
+            Provider::Cloudflare=>transcribe_cloudflare(path,&cfg.cf_account_id,&cfg.cf_api_token,lang).map(|(t,_)|t),
             _=>unreachable!()
         };
         match result{
-            Ok(t) if !t.trim().is_empty()&&valid()=>{router::record(p,start.elapsed(),true,200);if p==Provider::Local{stats.offline_used+=1;save_stats(&stats);}return Ok(t)},
-            Ok(_)=>{router::record(p,start.elapsed(),false,0);errors.push(format!("{}: порожній результат",p.name()));},
-            Err(e)=>{let code=if e.contains("429"){429}else if e.contains("401"){401}else if e.contains("403"){403}else{0};router::record(p,start.elapsed(),false,code);errors.push(format!("{}: {e}",p.name()));}
+            Ok(t) if !t.trim().is_empty()&&valid()=>{router::record_audio(p,seconds,start.elapsed(),true,200);return Ok(t)},
+            Ok(_)=>{router::record_audio(p,seconds,start.elapsed(),false,200);errors.push(format!("{}: порожній результат",p.name()));},
+            Err(e)=>{let code=if e.contains("429"){429}else if e.contains("401"){401}else if e.contains("403"){403}else if e.contains("402"){402}else{0};router::record_audio(p,seconds,start.elapsed(),false,code);errors.push(format!("{}: {e}",p.name()));}
         }
     }
     Err(if errors.is_empty(){"Немає доступної моделі голосу або вичерпано ліміт".into()}else{errors.join(" | ")})
@@ -419,7 +388,7 @@ fn safe_revision(original:&str,revision:&str)->bool{
     fn words(s:&str)->Vec<String>{s.split_whitespace().map(|w|w.chars().filter(|c|c.is_alphanumeric()||matches!(*c,'\''|'’')).flat_map(char::to_lowercase).collect::<String>()).filter(|w|!w.is_empty()).collect()}
     let a=words(original);let b=words(revision);
     if a==b{return true}
-    if a.concat()==b.concat(){return true}
+    // A change in word boundaries can change meaning (e.g. не хочу).
     if a.len()!=b.len(){return false}
     let neg=["не","ні","not","no","never","без"];
     let mut changed=0usize;
@@ -586,6 +555,7 @@ fn transcribe_cloudflare(
     api_token: &str,
     lang: Lang,
 ) -> Result<(String, u32), String> {
+    if !valid_cf_account(account_id){return Err("Некоректний Cloudflare Account ID".into());}
     let audio = fs::read(path).map_err(|_| "Файл запису не знайдено".to_string())?;
     if audio.len() < 1024 {
         return Err("Запис занадто короткий".into());
@@ -723,3 +693,5 @@ fn temporary_audio_removed_after_processing(){let p=std::env::temp_dir().join(fo
 
 #[test]
 fn voice_punctuation_and_revision(){assert_eq!(local_punctuation("привіт як справи",Lang::Uk),"Привіт, як справи?");assert_eq!(local_punctuation("hello , how are you",Lang::En),"Hello, how are you?");assert_eq!(local_punctuation("це тест , точно",Lang::Uk),"Це тест, точно.");assert!(safe_revision("Мені 20 років","Мені 20 років."));assert!(!safe_revision("Мені 20 років","Мені 29 років."));assert!(!safe_revision("я не хочу","я так хочу"));assert!(safe_revision("превіт як ти","Привіт, як ти?"));}
+
+#[test] fn revision_preserves_word_boundaries(){assert!(!safe_revision("не хочу","нехочу"));assert!(!safe_revision("ice cream","icecream"));assert!(valid_cf_account("0123456789abcdef0123456789abcdef"));assert!(!valid_cf_account("../bad"));}

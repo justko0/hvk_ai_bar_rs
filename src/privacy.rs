@@ -9,8 +9,10 @@ pub struct Guard{
 impl Guard {
     pub fn new()->Self {
         unsafe {
-            let initialized=CoInitializeEx(None,COINIT_MULTITHREADED).is_ok();
-            let ui=if initialized {CoCreateInstance(&CUIAutomation,None,CLSCTX_INPROC_SERVER).ok()}else{None};
+            let hr=CoInitializeEx(None,COINIT_MULTITHREADED);
+            let initialized=hr.is_ok();
+            // RPC_E_CHANGED_MODE means this thread already has a COM apartment.
+            let ui=if initialized || hr.0 as u32==0x80010106 {CoCreateInstance(&CUIAutomation,None,CLSCTX_INPROC_SERVER).ok()}else{None};
             Self{ui,previous:None,initialized}
         }
     }
@@ -39,3 +41,6 @@ impl Drop for Guard{
         if self.initialized {unsafe{CoUninitialize()}}
     }
 }
+
+thread_local!{static FOCUS_GUARD:Guard=Guard::new();}
+pub fn allowed()->bool{FOCUS_GUARD.with(Guard::allowed)}

@@ -430,6 +430,7 @@ impl SwiftPredictor {
             .query_row("SELECT COUNT(*) FROM ngrams", [], |r| r.get(0))
             .unwrap_or(0);
         let _=conn.execute_batch("PRAGMA optimize;
+            DELETE FROM feedback WHERE v=0.0 AND instr(k,':')=0;
             DELETE FROM feedback WHERE (k LIKE 'ctx:%' OR k LIKE 'miss:%' OR k LIKE 'fix:%') AND d < CAST(strftime('%s','now') AS INTEGER)/86400-365 AND ABS(v)<0.3;");
         if n > MAX_NGRAMS {
             let _ = conn.execute("DELETE FROM ngrams WHERE rowid IN

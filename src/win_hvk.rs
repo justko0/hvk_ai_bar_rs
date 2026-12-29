@@ -134,7 +134,7 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     }
     let mut pid: u32 = 0;
     GetWindowThreadProcessId(hwnd, &mut pid);
-    if !pid_is_hvk(pid) {
+    if pid == 0 || pid == std::process::id() || !pid_is_hvk(pid) {
         return 1;
     }
     let mut r = RECT {
