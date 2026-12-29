@@ -1,8 +1,7 @@
 #[path="settings.rs"] mod settings;
-#[path="focus.rs"] mod focus;
+use crate::{focus,privacy};
 use windows_sys::Win32::UI::WindowsAndMessaging::{WS_EX_LAYERED,SetLayeredWindowAttributes,LWA_ALPHA};
-#[path = "privacy.rs"]
-mod privacy;
+
 use crate::voice;
 use std::collections::HashSet;
 use std::process::Command;

@@ -1,6 +1,5 @@
-#[path="quality.rs"] mod quality;
-#[path="adaptive.rs"]
-mod adaptive;
+use crate::{quality,adaptive};
+use std::sync::Arc;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,7 +19,7 @@ const LEARN_BOOST: i64 = 40;
 const MAX_NGRAMS: i64 = 300_000;
 const BUCKET_REBUILD_COOLDOWN: Duration = Duration::from_secs(30);
 
-enum DbOp {
+pub(crate) enum DbOp {
     Feedback(String,f64,i64),
     Word(String, i64),
     Ngram(String, String, i64),
@@ -95,7 +94,7 @@ pub struct SwiftPredictor {
     freq: [HashMap<String, i64>; 2],
     display: [HashMap<String, String>; 2],
     sorted_words: [Vec<String>; 2],
-    bucket_cache: HashMap<(usize, char), Vec<String>>,
+    bucket_cache: HashMap<(usize, char), Arc<Vec<String>>>,
     bucket_dirty: HashSet<(usize, char)>,
     bucket_ts: HashMap<(usize, char), Instant>,
     ngrams: HashMap<String, HashMap<String, i64>>,
@@ -708,7 +707,7 @@ impl SwiftPredictor {
         prev[lb]
     }
 
-    fn bucket(&mut self, lang: Lang, ch: char) -> &[String] {
+    fn bucket(&mut self, lang: Lang, ch: char) -> Arc<Vec<String>> {
         let key = (lang.idx(), ch);
         let now = Instant::now();
         let need_rebuild = !self.bucket_cache.contains_key(&key)
@@ -729,11 +728,11 @@ impl SwiftPredictor {
             let mut bucket = words[lo..hi].to_vec();
             bucket.sort_by(|a, b| freq.get(b).unwrap_or(&0).cmp(freq.get(a).unwrap_or(&0)));
             bucket.truncate(6000);
-            self.bucket_cache.insert(key, bucket);
+            self.bucket_cache.insert(key, Arc::new(bucket));
             self.bucket_dirty.remove(&key);
             self.bucket_ts.insert(key, now);
         }
-        self.bucket_cache.get(&key).map(Vec::as_slice).unwrap_or(&[])
+        self.bucket_cache.get(&key).cloned().unwrap_or_default()
     }
 
     pub fn get_prefix_matches(
@@ -838,10 +837,10 @@ impl SwiftPredictor {
         if self.corrections_enabled && results.len() < limit && (4..=36).contains(&p_chars.len()) {
             let max_d = if p_chars.len() <= 4 { 1 } else { 2 };
             let lp = p_chars.len();
-            let candidates: Vec<String> = self.bucket(lang, first_ch).to_vec();
+            let candidates = self.bucket(lang, first_ch);
             let mut fuzzy: Vec<(f32, f64, String)> = Vec::new();
-            for w in candidates {
-                if seen.contains(&w) {
+            for w in candidates.iter() {
+                if seen.contains(w) {
                     continue;
                 }
                 let lw=w.chars().count();if lw.abs_diff(lp)>max_d && lw<=lp{continue;}
@@ -858,9 +857,9 @@ impl SwiftPredictor {
                     d_opt = Some(1.5);
                 }
                 if let Some(d) = d_opt {
-                    let sc = *self.freq[li].get(&w).unwrap_or(&0) as f64
-                        + 20_000.0 * *dist.get(&w).unwrap_or(&0.0);
-                    fuzzy.push((d, -sc, w));
+                    let sc = *self.freq[li].get(w).unwrap_or(&0) as f64
+                        + 20_000.0 * *dist.get(w).unwrap_or(&0.0);
+                    fuzzy.push((d, -sc, w.clone()));
                 }
             }
             fuzzy.sort_by(|a, b| {

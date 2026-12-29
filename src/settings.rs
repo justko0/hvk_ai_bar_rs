@@ -166,7 +166,7 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
             if c.voice_polish && (!old.voice_polish||(!c.offline&&old.offline)||c.openrouter_enabled!=old.openrouter_enabled||c.openrouter_key!=old.openrouter_key||c.gemini_api_key!=old.gemini_api_key) && MessageBoxW(h,wide("Gemini та дозволений OpenRouter можуть отримати розпізнаний текст для виправлення. В офлайні текст не надсилається. Дозволити?").as_ptr(),wide("AI-корекція диктування").as_ptr(),MB_YESNO|MB_DEFBUTTON2)!=IDYES{return 0}
             if config::save_config(&c).is_err(){note(h,"Не вдалося записати конфігурацію або ключі");return 0}
             for (name,before,after) in [("Gemini",&old.gemini_api_key,&c.gemini_api_key),("Groq",&old.groq_api_key,&c.groq_api_key),("Cloudflare",&old.cf_api_token,&c.cf_api_token),("OpenRouter",&old.openrouter_key,&c.openrouter_key)]{
-                if !before.is_empty() && after.is_empty() && config::vault::store(name,"").is_err(){note(h,"Не вдалося видалити ключ");return 0}
+                if !before.is_empty() && after.is_empty() && crate::vault::store(name,"").is_err(){note(h,"Не вдалося видалити ключ");return 0}
             }
             let _=sh.tx.send(InputEvent::Apply(c));
             DestroyWindow(h);return 0
@@ -199,6 +199,7 @@ fn tab(id:i32)->Option<usize>{
 unsafe fn switch(h:HWND,page:usize){
     if page>=NAV.len(){return;}
     PAGE.set(page);
+    skin::refresh_model_status(h);
     let mut ctrl=GetWindow(h,GW_CHILD);
     while ctrl!=0{
         let id=GetDlgCtrlID(ctrl);

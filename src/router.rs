@@ -53,28 +53,26 @@ fn reserve_inner(p:Provider,seconds:u64,prediction:bool)->bool{
     if prediction{let n=number(item,"predictions");item["predictions"]=json!(n.saturating_add(1));}
     let n=number(item,"attempts");item["attempts"]=json!(n.saturating_add(1));save(&s)
 }
-pub fn record(p:Provider,elapsed:Duration,ok:bool,code:u16){
+pub fn record(p:Provider,elapsed:Duration,ok:bool,code:u16){record_inner(p,None,elapsed,ok,code);}
+pub fn record_audio(p:Provider,seconds:u64,elapsed:Duration,ok:bool,code:u16){record_inner(p,Some(seconds),elapsed,ok,code);}
+fn record_inner(p:Provider,audio:Option<u64>,elapsed:Duration,ok:bool,code:u16){
     let t=now();let mut s=state().lock().unwrap_or_else(|e|e.into_inner());reset(&mut s,t);
     let item=&mut s["providers"][p.name()];if !item.is_object(){*item=json!({});}
     let k=if ok{"success"}else{"errors"};let n=number(item,k);item[k]=json!(n.saturating_add(1));
     let ms=number(item,"ms");item["ms"]=json!(ms.saturating_add(elapsed.as_millis() as u64));
     if !ok && code!=200 && p!=Provider::Local {item["pause_until"]=json!(t+match code{429=>60,401|403|402=>300,_=>10});}
-    save(&s);
-}
-// A provider may bill an interrupted request; only refund a definitive rejection.
-pub fn record_audio(p:Provider,seconds:u64,elapsed:Duration,ok:bool,code:u16){
-    record(p,elapsed,ok,code);
-    let mut s=state().lock().unwrap_or_else(|e|e.into_inner());reset(&mut s,now());
-    let item=&mut s["providers"][p.name()];if !item.is_object(){*item=json!({});}
-    if ok{item["audio_success"]=json!(number(item,"audio_success").saturating_add(1));}
-    if matches!(code,401|402|403|429){
-        if p==Provider::Groq {
-            item["audio_seconds"]=json!(number(item,"audio_seconds").saturating_sub(seconds));
-            let mut history=item["audio_hour"].as_array().cloned().unwrap_or_default();
-            if let Some(i)=history.iter().rposition(|a|a[1].as_u64()==Some(seconds)){history.remove(i);}
-            item["audio_hour"]=json!(history);
+    if let Some(seconds)=audio{
+        if ok{item["audio_success"]=json!(number(item,"audio_success").saturating_add(1));}
+        // An ambiguous interruption may still be billed. Refund only definite rejections.
+        if matches!(code,401|402|403|429){
+            if p==Provider::Groq{
+                item["audio_seconds"]=json!(number(item,"audio_seconds").saturating_sub(seconds));
+                let mut history=item["audio_hour"].as_array().cloned().unwrap_or_default();
+                if let Some(i)=history.iter().rposition(|a|a[1].as_u64()==Some(seconds)){history.remove(i);}
+                item["audio_hour"]=json!(history);
+            }
+            if p==Provider::Cloudflare{item["cf_neurons"]=json!(number(item,"cf_neurons").saturating_sub((seconds.saturating_mul(3)+1)/2));}
         }
-        if p==Provider::Cloudflare{item["cf_neurons"]=json!(number(item,"cf_neurons").saturating_sub((seconds.saturating_mul(3)+1)/2));}
     }
     let _=save(&s);
 }

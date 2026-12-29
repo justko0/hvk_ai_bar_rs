@@ -1,4 +1,4 @@
-#[path="capture.rs"] mod capture;
+use crate::capture;
 use std::fs;
 use std::sync::{Mutex,atomic::AtomicU32};
 use std::io::{Read,Write};
@@ -89,7 +89,6 @@ pub fn whisper_dir() -> Result<PathBuf, String> {
 }
 
 pub fn install_offline_whisper(tier:&str, on_progress: impl Fn(&str)) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
     CANCEL_DOWNLOAD.store(false,Ordering::Release);
     let dir = whisper_dir()?;
     fs::create_dir_all(&dir).map_err(|e| format!("Не вдалося створити папку whisper: {e}"))?;
@@ -116,14 +115,13 @@ pub fn install_offline_whisper(tier:&str, on_progress: impl Fn(&str)) -> Result<
                 .call()
             {
                 Ok(resp) => {
-                    let mut reader = resp.into_reader();
-                    let mut out = fs::File::create(&zip_path).map_err(|e| e.to_string())?;
-                    if let Err(e) = std::io::copy(&mut reader.by_ref().take(16*1024*1024), &mut out) {
-                        last_err = e.to_string();
-                        drop(out);
-                        let _ = fs::remove_file(&zip_path);
-                        continue;
-                    }
+                    const MAX_ARCHIVE:u64=128*1024*1024;
+                    if resp.header("Content-Length").and_then(|n|n.parse::<u64>().ok()).is_some_and(|n|n>MAX_ARCHIVE){return Err("Архів Whisper завеликий".into())}
+                    let mut reader=resp.into_reader();let mut out=fs::File::create(&zip_path).map_err(|e|e.to_string())?;
+                    let mut data=[0u8;65536];let mut total=0u64;
+                    loop{cancelled()?;let n=reader.read(&mut data).map_err(|e|e.to_string())?;if n==0{break;}total+=n as u64;if total>MAX_ARCHIVE{drop(out);let _=fs::remove_file(&zip_path);return Err("Архів Whisper перевищив 128 МіБ".into());}out.write_all(&data[..n]).map_err(|e|e.to_string())?;}
+                    out.sync_all().map_err(|e|e.to_string())?;
+                    drop(out);
                     downloaded = true;
                     break;
                 }
@@ -141,21 +139,8 @@ pub fn install_offline_whisper(tier:&str, on_progress: impl Fn(&str)) -> Result<
         if format!("{:x}",digest.finalize())!=expected{let _=fs::remove_file(&zip_path);return Err("SHA-256 архіву whisper.cpp не збігається".into());}
         cancelled()?;
         on_progress("Розпакування whisper.cpp…");
-        let zip_s = zip_path.to_string_lossy().replace('\'', "''");
-        let dir_s = dir.to_string_lossy().replace('\'', "''");
-        let ps = format!(
-            "$ErrorActionPreference = 'Stop'; Expand-Archive -LiteralPath '{zip_s}' -DestinationPath '{dir_s}' -Force; \
-             Get-ChildItem -LiteralPath '{dir_s}' -Recurse -File | Where-Object {{ $_.DirectoryName -ne '{dir_s}' -and ($_.Extension -eq '.exe' -or $_.Extension -eq '.dll') }} | Move-Item -Destination '{dir_s}' -Force"
-        );
-        let status = std::process::Command::new("powershell")
-            .creation_flags(0x08000000)
-            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
-            .status()
-            .map_err(|e| format!("Помилка розпакування: {e}"))?;
-        let _ = fs::remove_file(&zip_path);
-        if !status.success() || !exe.is_file() {
-            return Err("Не вдалося знайти whisper-cli.exe після розпакування".into());
-        }
+        crate::archive::extract_runtime(&zip_path,&dir,"whisper-cli.exe",cancelled)?;
+        let _=fs::remove_file(&zip_path);
     }
 
     if !model.is_file() || file_hash(&model).ok().as_deref()!=Some(hash) {

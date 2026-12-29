@@ -32,10 +32,8 @@ fn download(url:&str,path:&Path,hash:&str,cap:u64,progress:&impl Fn(&str))->Resu
 pub fn install(progress:impl Fn(&str))->Result<(),String>{
     CANCEL.store(false,Ordering::Release);let d=dir();fs::create_dir_all(&d).map_err(|e|e.to_string())?;if ready(){return Ok(())}
     let archive=d.join("runtime.zip");progress("llama.cpp…");download(ZIP,&archive,ZIP_HASH,128*1024*1024,&progress)?;
-    let zip=archive.to_string_lossy().replace('\'',"''");let dest=d.to_string_lossy().replace('\'',"''");
-    let script=format!("$ErrorActionPreference='Stop'; Expand-Archive -LiteralPath '{zip}' -DestinationPath '{dest}' -Force; Get-ChildItem -LiteralPath '{dest}' -Recurse -File | Where-Object {{ $_.DirectoryName -ne '{dest}' -and ($_.Extension -eq '.exe' -or $_.Extension -eq '.dll') }} | Move-Item -Destination '{dest}' -Force");
-    let status=Command::new("powershell.exe").creation_flags(0x08000000).args(["-NoProfile","-NonInteractive","-Command",&script]).status().map_err(|e|e.to_string())?;
-    if !status.success()||!cli().is_file(){return Err("llama.cpp extraction failed".into())}let _=fs::remove_file(archive);
+    crate::archive::extract_runtime(&archive,&d,"llama-cli.exe",||if CANCEL.load(Ordering::Acquire){Err("Скасовано".into())}else{Ok(())})?;
+    let _=fs::remove_file(archive);
     progress("Qwen 0.5B · ~491 МБ");download(&format!("https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/{MODEL}"),&d.join(MODEL),MODEL_HASH,550*1024*1024,&progress)?;
     fs::write(d.join("verified-v1"),MODEL_HASH).map_err(|e|e.to_string())
 }

@@ -1,4 +1,4 @@
-#[path="vault.rs"] pub mod vault;
+use crate::vault;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};

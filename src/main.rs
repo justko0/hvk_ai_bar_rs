@@ -1,6 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod ai;
+mod adaptive;
+mod capture;
+mod focus;
+mod privacy;
+mod quality;
+mod vault;
+mod archive;
 mod router;
 mod local_ai;
 mod config;

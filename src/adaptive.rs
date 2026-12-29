@@ -1,7 +1,8 @@
 use std::collections::{HashMap,HashSet};
 use std::time::{SystemTime,UNIX_EPOCH};
 use crate::text::clean_token;
-use super::{DbOp, Sender};
+use crate::predictor::DbOp;
+use std::sync::mpsc::Sender;
 use rusqlite::Connection;
 fn day()->i64 { (SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()/86400) as i64 }
 pub fn first(s:&str)->String { clean_token(s.split_whitespace().next().unwrap_or("")) }
